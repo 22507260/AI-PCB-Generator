@@ -37,7 +37,12 @@ class AIClient:
             )
 
         base_url = settings.openai_base_url.strip() or None
-        self._client = OpenAI(api_key=self._api_key, base_url=base_url)
+        self._client = OpenAI(
+            api_key=self._api_key,
+            base_url=base_url,
+            timeout=settings.openai_timeout,
+            max_retries=settings.openai_max_retries,
+        )
 
     # ------------------------------------------------------------------
     # Public API

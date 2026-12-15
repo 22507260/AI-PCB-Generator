@@ -31,6 +31,7 @@ from src.gui.settings_dialog import SettingsDialog
 from src.gui.i18n import tr, Translator
 from src.gui.icons import workspace_icon
 from src.gui.theme import ThemeManager
+from src.config import default_file_path
 from src.utils.file_io import save_project, load_project
 from src.utils.logger import get_logger
 
@@ -356,7 +357,7 @@ class MainWindow(QMainWindow):
 
     def _open_project(self):
         path, _ = QFileDialog.getOpenFileName(
-            self, tr("dialog_open_project"), "", tr("file_filter_project")
+            self, tr("dialog_open_project"), default_file_path(), tr("file_filter_project")
         )
         if not path:
             return
@@ -373,7 +374,7 @@ class MainWindow(QMainWindow):
             return
 
         path, _ = QFileDialog.getSaveFileName(
-            self, tr("dialog_save_project"), f"{self._spec.name}.apcb",
+            self, tr("dialog_save_project"), default_file_path(f"{self._spec.name}.apcb"),
             tr("file_filter_apcb"),
         )
         if not path:

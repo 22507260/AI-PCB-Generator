@@ -13,6 +13,7 @@ from PySide6.QtWidgets import (
 from PySide6.QtCore import Qt
 
 from src.ai.schemas import CircuitSpec, ComponentSpec
+from src.config import default_file_path
 from src.gui.i18n import tr, Translator
 from src.utils.logger import get_logger
 
@@ -99,7 +100,7 @@ class ComponentPanel(QWidget):
             return
 
         path, _ = QFileDialog.getSaveFileName(
-            self, tr("dialog_save_bom"), "bom.csv", tr("file_filter_csv")
+            self, tr("dialog_save_bom"), default_file_path("bom.csv"), tr("file_filter_csv")
         )
         if not path:
             return

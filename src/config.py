@@ -22,12 +22,26 @@ class AppSettings(BaseSettings):
     openai_model: str = Field(default="gpt-4o", description="OpenAI model name")
     openai_max_tokens: int = Field(default=8192, description="Max tokens per response")
     openai_temperature: float = Field(default=0.2, description="Sampling temperature")
+    openai_timeout: float = Field(
+        default=600.0,
+        gt=0,
+        description="Seconds to wait for one AI response (raise for slow local models)",
+    )
+    openai_max_retries: int = Field(
+        default=2,
+        ge=0,
+        description="Retries after a failed or timed-out AI request (0 = fail on first error)",
+    )
 
     # --- Paths ---
     kicad_path: str = Field(default="", description="KiCad installation directory")
     kicad_3dmodels_path: str = Field(default="", description="KiCad 3D models directory (auto-detected if empty)")
     freerouting_jar: str = Field(default="", description="Path to freerouting.jar")
     ngspice_path: str = Field(default="", description="Path to ngspice executable")
+    default_file_dir: str = Field(
+        default="",
+        description="Folder the project open/save and BOM dialogs start in (empty = current directory)",
+    )
 
     # --- PCB Defaults ---
     default_trace_width_mm: float = Field(default=0.25)
@@ -70,3 +84,16 @@ def get_settings() -> AppSettings:
     if env_path.exists():
         os.environ.setdefault("ENV_FILE", str(env_path))
     return AppSettings(_env_file=str(env_path) if env_path.exists() else None)
+
+
+def default_file_path(file_name: str = "") -> str:
+    """Return the starting path for file dialogs.
+
+    Joins *file_name* onto the configured ``default_file_dir`` when that folder
+    exists; otherwise returns *file_name* unchanged, so Qt falls back to the
+    current working directory as before.
+    """
+    folder = get_settings().default_file_dir.strip()
+    if not folder or not Path(folder).is_dir():
+        return file_name
+    return str(Path(folder) / file_name) if file_name else folder
