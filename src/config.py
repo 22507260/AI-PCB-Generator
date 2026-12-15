@@ -22,6 +22,16 @@ class AppSettings(BaseSettings):
     openai_model: str = Field(default="gpt-4o", description="OpenAI model name")
     openai_max_tokens: int = Field(default=8192, description="Max tokens per response")
     openai_temperature: float = Field(default=0.2, description="Sampling temperature")
+    openai_timeout: float = Field(
+        default=600.0,
+        gt=0,
+        description="Seconds to wait for one AI response (raise for slow local models)",
+    )
+    openai_max_retries: int = Field(
+        default=2,
+        ge=0,
+        description="Retries after a failed or timed-out AI request (0 = fail on first error)",
+    )
 
     # --- Paths ---
     kicad_path: str = Field(default="", description="KiCad installation directory")
