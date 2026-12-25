@@ -15,7 +15,7 @@ from pathlib import Path
 
 from src.ai.schemas import CircuitSpec, ComponentSpec
 from src.pcb.generator import Board, PCBGenerator
-from src.pcb.exporter import export_gerber, export_kicad_pcb
+from src.pcb.exporter import _flip_y, export_gerber, export_kicad_pcb
 from src.utils.logger import get_logger
 
 log = get_logger("pcb.manufacturing")
@@ -259,7 +259,8 @@ def generate_cpl_csv(board: Board, path: Path | str) -> Path:
                 comp.value,
                 comp.footprint,
                 f"{comp.x_mm:.4f}",
-                f"{comp.y_mm:.4f}",
+                # Y-up, matching the Gerber files (see exporter._flip_y)
+                f"{_flip_y(comp.y_mm):.4f}",
                 f"{comp.rotation_deg:.1f}",
                 layer_name,
             ])

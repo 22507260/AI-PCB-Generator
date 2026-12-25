@@ -412,6 +412,16 @@ def _mm_to_coord(mm: float) -> int:
     return int(round(mm * 1_000_000))
 
 
+def _flip_y(y_mm: float) -> float:
+    """Convert a board Y (Y-down, as in KiCad) to Gerber/Excellon Y (Y-up).
+
+    Board, KiCad and SVG coordinates grow downward; Gerber and Excellon
+    coordinates grow upward. Negating Y, as KiCad's own plotter does, keeps the
+    fabricated board the right way up instead of mirrored top-to-bottom.
+    """
+    return -y_mm
+
+
 def _gerber_header(file_function: str, layer_num: int = 1,
                    layer_side: str = "Top") -> list[str]:
     """Generate RS-274X header lines."""
@@ -509,9 +519,9 @@ def export_gerber(board: Board, output_dir: Path | str) -> list[Path]:
             d = _get_aperture("circle", trace.width_mm)
             lines.append(f"D{d}*")
             x1 = _mm_to_coord(trace.start_x)
-            y1 = _mm_to_coord(trace.start_y)
+            y1 = _mm_to_coord(_flip_y(trace.start_y))
             x2 = _mm_to_coord(trace.end_x)
-            y2 = _mm_to_coord(trace.end_y)
+            y2 = _mm_to_coord(_flip_y(trace.end_y))
             lines.append(f"X{x1}Y{y1}D02*")
             lines.append(f"X{x2}Y{y2}D01*")
 
@@ -522,7 +532,7 @@ def export_gerber(board: Board, output_dir: Path | str) -> list[Path]:
             d = _get_aperture(pad.shape or "circle", pw, ph)
             lines.append(f"D{d}*")
             x = _mm_to_coord(pad.x_mm)
-            y = _mm_to_coord(pad.y_mm)
+            y = _mm_to_coord(_flip_y(pad.y_mm))
             lines.append(f"X{x}Y{y}D03*")
 
         # Flash vias
@@ -530,7 +540,7 @@ def export_gerber(board: Board, output_dir: Path | str) -> list[Path]:
             d = _get_aperture("circle", via.diameter_mm)
             lines.append(f"D{d}*")
             x = _mm_to_coord(via.x_mm)
-            y = _mm_to_coord(via.y_mm)
+            y = _mm_to_coord(_flip_y(via.y_mm))
             lines.append(f"X{x}Y{y}D03*")
 
         lines.extend(_gerber_footer())
@@ -587,14 +597,14 @@ def export_gerber(board: Board, output_dir: Path | str) -> list[Path]:
             d = _get_mask_ap(pad.shape or "circle", pw, ph)
             lines.append(f"D{d}*")
             x = _mm_to_coord(pad.x_mm)
-            y = _mm_to_coord(pad.y_mm)
+            y = _mm_to_coord(_flip_y(pad.y_mm))
             lines.append(f"X{x}Y{y}D03*")
 
         for via in board.vias:
             d = _get_mask_ap("circle", via.diameter_mm)
             lines.append(f"D{d}*")
             x = _mm_to_coord(via.x_mm)
-            y = _mm_to_coord(via.y_mm)
+            y = _mm_to_coord(_flip_y(via.y_mm))
             lines.append(f"X{x}Y{y}D03*")
 
         lines.extend(_gerber_footer())
@@ -611,9 +621,9 @@ def export_gerber(board: Board, output_dir: Path | str) -> list[Path]:
     for comp in board.components:
         x0_mm, y0_mm, x1_mm, y1_mm = _component_silk_bounds(comp)
         x0 = _mm_to_coord(x0_mm)
-        y0 = _mm_to_coord(y0_mm)
+        y0 = _mm_to_coord(_flip_y(y0_mm))
         x1 = _mm_to_coord(x1_mm)
-        y1 = _mm_to_coord(y1_mm)
+        y1 = _mm_to_coord(_flip_y(y1_mm))
         silk_lines.append(f"X{x0}Y{y0}D02*")
         silk_lines.append(f"X{x1}Y{y0}D01*")
         silk_lines.append(f"X{x1}Y{y1}D01*")
@@ -638,10 +648,10 @@ def export_gerber(board: Board, output_dir: Path | str) -> list[Path]:
         (o.x_mm, o.y_mm + o.height_mm),
     ]
     x0 = _mm_to_coord(corners[0][0])
-    y0 = _mm_to_coord(corners[0][1])
+    y0 = _mm_to_coord(_flip_y(corners[0][1]))
     edge_lines.append(f"X{x0}Y{y0}D02*")
     for cx, cy in corners[1:]:
-        edge_lines.append(f"X{_mm_to_coord(cx)}Y{_mm_to_coord(cy)}D01*")
+        edge_lines.append(f"X{_mm_to_coord(cx)}Y{_mm_to_coord(_flip_y(cy))}D01*")
     edge_lines.append(f"X{x0}Y{y0}D01*")  # close outline
 
     edge_lines.extend(_gerber_footer())
@@ -654,9 +664,9 @@ def export_gerber(board: Board, output_dir: Path | str) -> list[Path]:
     for comp in board.components:
         for pad in comp.pads:
             if pad.drill_mm > 0:
-                drill_holes.append((pad.x_mm, pad.y_mm, pad.drill_mm))
+                drill_holes.append((pad.x_mm, _flip_y(pad.y_mm), pad.drill_mm))
     for via in board.vias:
-        drill_holes.append((via.x_mm, via.y_mm, via.drill_mm))
+        drill_holes.append((via.x_mm, _flip_y(via.y_mm), via.drill_mm))
 
     if drill_holes:
         # Group by drill diameter
