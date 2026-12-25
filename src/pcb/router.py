@@ -15,6 +15,7 @@ import tempfile
 from pathlib import Path
 
 from src.pcb.generator import Board, TraceSegment, Via
+from src.pcb.specctra import export_dsn, import_ses, unconnected_pad_pairs
 from src.config import get_settings
 from src.vendor import find_freerouting_jar
 from src.utils.logger import get_logger
@@ -82,55 +83,7 @@ class FreeroutingRouter:
 
     def _export_dsn(self, path: Path) -> None:
         """Write the board in Specctra DSN format."""
-        b = self.board
-        o = b.outline
-        lines: list[str] = []
-
-        lines.append("(pcb board.dsn")
-        lines.append("  (parser (string_quote \") (host_cad KiCad) (host_version ai-pcb))")
-        lines.append(f"  (resolution mm 1000)")
-        lines.append(f"  (unit mm)")
-
-        # Structure
-        lines.append("  (structure")
-        for layer_idx in range(b.layers):
-            name = f"F.Cu" if layer_idx == 0 else (f"B.Cu" if layer_idx == b.layers - 1 else f"In{layer_idx}.Cu")
-            lines.append(f'    (layer "{name}" (type signal))')
-        lines.append(f"    (boundary (rect pcb {o.x_mm} {o.y_mm} {o.x_mm + o.width_mm} {o.y_mm + o.height_mm}))")
-        lines.append(f"    (rule (width {b.constraints.trace_width_mm}) (clearance {b.constraints.clearance_mm}))")
-        lines.append("  )")
-
-        # Placement
-        lines.append("  (placement")
-        for comp in b.components:
-            lines.append(f'    (component "{comp.footprint}"')
-            lines.append(f'      (place "{comp.ref}" {comp.x_mm} {comp.y_mm} {comp.layer} {comp.rotation_deg})')
-            lines.append("    )")
-        lines.append("  )")
-
-        # Library (simplified)
-        lines.append("  (library")
-        for comp in b.components:
-            lines.append(f'    (image "{comp.footprint}"')
-            for pad in comp.pads:
-                lines.append(
-                    f'      (pin round_pad "{pad.number}" {pad.x_mm - comp.x_mm} {pad.y_mm - comp.y_mm})'
-                )
-            lines.append("    )")
-        lines.append("  )")
-
-        # Network
-        lines.append("  (network")
-        net_names = b.get_net_names()
-        for net_name in net_names:
-            pads = b.get_pads_for_net(net_name)
-            pins_str = " ".join(f'"{p.component_ref}"-"{p.number}"' for p in pads)
-            lines.append(f'    (net "{net_name}" (pins {pins_str}))')
-        lines.append("  )")
-
-        lines.append(")")
-
-        path.write_text("\n".join(lines), encoding="utf-8")
+        path.write_text(export_dsn(self.board), encoding="utf-8")
         log.debug("Exported DSN to %s", path)
 
     # ------------------------------------------------------------------
@@ -138,8 +91,9 @@ class FreeroutingRouter:
     # ------------------------------------------------------------------
 
     def _run_freerouting(self, dsn: Path, ses: Path, timeout: int) -> None:
-        """Invoke Freerouting CLI as a subprocess."""
-        cmd = ["java", "-jar", self._jar, "-de", str(dsn), "-do", str(ses)]
+        """Invoke Freerouting headless as a subprocess (working dir: the temp folder)."""
+        cmd = ["java", "-jar", self._jar, "-de", str(dsn), "-do", str(ses),
+               "--gui.enabled=false"]
         log.info("Running Freerouting: %s", " ".join(cmd))
 
         try:
@@ -148,6 +102,7 @@ class FreeroutingRouter:
                 capture_output=True,
                 text=True,
                 timeout=timeout,
+                cwd=str(dsn.parent),
             )
             if result.returncode != 0:
                 log.error("Freerouting stderr: %s", result.stderr)
@@ -162,64 +117,35 @@ class FreeroutingRouter:
     # ------------------------------------------------------------------
 
     def _import_ses(self, path: Path) -> None:
-        """Parse Specctra SES file and update board traces.
+        """Replace the board's traces with the routed wires from a Freerouting SES.
 
-        SES parsing is simplified — handles basic wiring structures.
+        Raises RoutingError when the session holds no wires, so the caller
+        falls back to the internal router instead of leaving the board empty.
+        Connections Freerouting left unrouted stay as guide lines.
         """
-        content = path.read_text(encoding="utf-8")
+        traces, vias = import_ses(path.read_text(encoding="utf-8"), self.board)
+        if not traces:
+            raise RoutingError("Freerouting returned no routed wires")
 
-        # Clear ratsnest traces (they'll be replaced by routed traces)
-        self.board.traces.clear()
+        guide_widths: dict[str, float] = {}
+        for t in self.board.traces:
+            guide_widths[t.net_name] = max(guide_widths.get(t.net_name, 0.0), t.width_mm)
+        self.board.traces = traces
+        self.board.vias = vias
 
-        # Basic SES wire extraction
-        # Full parser would use a proper S-expression parser;
-        # this handles the common `(wire (path …))` pattern.
-        import re
-
-        wire_pattern = re.compile(
-            r'\(wire\s+\(path\s+"?([^")\s]+)"?\s+([\d.]+)\s+'
-            r'([\d.\s-]+)\)',
-            re.DOTALL,
-        )
-        for match in wire_pattern.finditer(content):
-            layer = match.group(1)
-            width = float(match.group(2))
-            coords = match.group(3).strip().split()
-
-            # Coordinates come in pairs (x y x y …)
-            points = []
-            for i in range(0, len(coords) - 1, 2):
-                try:
-                    points.append((float(coords[i]), float(coords[i + 1])))
-                except (ValueError, IndexError):
-                    continue
-
-            for i in range(len(points) - 1):
-                self.board.traces.append(TraceSegment(
-                    start_x=points[i][0],
-                    start_y=points[i][1],
-                    end_x=points[i + 1][0],
-                    end_y=points[i + 1][1],
-                    width_mm=width,
-                    layer=layer,
-                ))
-
-        # Extract vias
-        via_pattern = re.compile(
-            r'\(via\s+"?[^")\s]+"?\s+([\d.]+)\s+([\d.]+)',
-        )
-        for match in via_pattern.finditer(content):
-            self.board.vias.append(Via(
-                x_mm=float(match.group(1)),
-                y_mm=float(match.group(2)),
-                diameter_mm=self.board.constraints.via_diameter_mm,
-                drill_mm=self.board.constraints.via_drill_mm,
+        missing = unconnected_pad_pairs(self.board)
+        for a, b in missing:
+            self.board.traces.append(TraceSegment(
+                net_name=a.net_name, start_x=a.x_mm, start_y=a.y_mm, end_x=b.x_mm, end_y=b.y_mm,
+                width_mm=guide_widths.get(a.net_name, self.board.constraints.trace_width_mm),
+                is_ratsnest=True,
             ))
-
+        if missing:
+            log.warning("Freerouting left %d connection(s) unrouted.", len(missing))
         log.info(
             "Imported %d trace segments and %d vias from SES.",
-            len(self.board.traces),
-            len(self.board.vias),
+            len(traces),
+            len(vias),
         )
 
     # ------------------------------------------------------------------

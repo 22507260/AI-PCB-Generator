@@ -265,7 +265,10 @@ class DFMEngine:
                 for j in range(i + 1, len(vectors)):
                     (ax, ay), (bx, by) = vectors[i], vectors[j]
                     cos_angle = max(-1.0, min(1.0, ax * bx + ay * by))
-                    sharpest = min(sharpest, math.degrees(math.acos(cos_angle)))
+                    angle = math.degrees(math.acos(cos_angle))
+                    if angle < 2.0:
+                        continue  # overlapping copper (e.g. a wire doubling into a via): no wedge
+                    sharpest = min(sharpest, angle)
             if sharpest < _ACID_TRAP_MAX_DEG:
                 x, y = kx / 100, ky / 100
                 issues.append(DFMIssue(
