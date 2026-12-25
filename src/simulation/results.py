@@ -68,6 +68,7 @@ class AnalysisConfig:
     ac_n_points: int = 100
     ac_f_start: float = 1.0      # Hz
     ac_f_stop: float = 1e6       # Hz
+    ac_source: str = ""          # source given the 1 V AC stimulus ("" = first source)
 
     # DC sweep
     dc_source: str = ""          # source name (e.g. "V1")

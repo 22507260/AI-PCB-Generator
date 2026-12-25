@@ -94,6 +94,7 @@ class NgSpiceEngine:
             else:
                 result = parse_stdout(raw_output, config)
 
+            _restore_node_case(result, netlist)
             result.engine_used = "ngspice"
             result.raw_output = raw_output
             return result
@@ -119,3 +120,33 @@ class NgSpiceEngine:
                 shutil.rmtree(tmpdir, ignore_errors=True)
             except Exception:
                 pass
+
+
+def _restore_node_case(result: SimulationResult, netlist: str) -> None:
+    """NgSpice lower-cases node and source names; restore the netlist's spelling.
+
+    Keeps results consistent with the built-in solver (``VOUT``, not ``vout``).
+    """
+    import re
+
+    spelling: dict[str, str] = {}
+    for token in re.findall(r"[A-Za-z0-9_]+", netlist):
+        spelling.setdefault(token.lower(), token)
+
+    def fix(name: str) -> str:
+        return re.sub(
+            r"(?<=[vViI]\()([^)]+)(?=\))",
+            lambda m: spelling.get(m.group(1).lower(), m.group(1)),
+            name,
+        ) if "(" in name else spelling.get(name.lower(), name)
+
+    if result.operating_point:
+        op = result.operating_point
+        op.node_voltages = {fix(k): v for k, v in op.node_voltages.items()}
+        op.branch_currents = {fix(k): v for k, v in op.branch_currents.items()}
+    if result.signals:
+        renamed = {}
+        for key, wave in result.signals.items():
+            wave.name = fix(wave.name)
+            renamed[fix(key)] = wave
+        result.signals = renamed
