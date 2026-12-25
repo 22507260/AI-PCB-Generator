@@ -10,7 +10,9 @@ import math
 from dataclasses import dataclass, field
 from enum import Enum
 
-from src.pcb.generator import Board, Pad, PlacedComponent, TraceSegment, Via
+from src.pcb.generator import (
+    Board, Pad, PlacedComponent, TraceSegment, Via, pad_edge_gap, placed_extent,
+)
 from src.utils.logger import get_logger
 
 log = get_logger("pcb.dfm")
@@ -70,6 +72,11 @@ _TRACE_CURRENT_CAPACITY: list[tuple[float, float]] = [
 ]
 
 
+# Copper wedges narrower than this at a trace junction are reported as acid
+# traps (DFM-003). Slightly under 90° so grid-snapped right angles pass.
+_ACID_TRAP_MAX_DEG = 85.0
+
+
 def _max_current_for_width(width_mm: float) -> float:
     """Interpolate max current for a given trace width."""
     if width_mm <= _TRACE_CURRENT_CAPACITY[0][0]:
@@ -103,6 +110,23 @@ class DFMEngine:
     def run_all(self) -> list[DFMIssue]:
         """Execute all DFM checks and return issues."""
         issues: list[DFMIssue] = []
+
+        unrouted = self.board.unrouted_nets()
+        if unrouted:
+            total = sum(1 for n in self.board.get_net_names()
+                        if len(self.board.get_pads_for_net(n)) >= 2)
+            issues.append(DFMIssue(
+                category=DFMCategory.MANUFACTURING,
+                severity=DFMSeverity.INFO,
+                code="DFM-000",
+                title="Board not fully routed",
+                description=(
+                    f"{len(unrouted)} of {total} nets have no routed copper. Trace checks "
+                    "(DFM-001 current capacity, DFM-003 acid traps, DFM-012 length "
+                    "matching) only cover routed traces."
+                ),
+                recommendation="Route the board, then run the design review again.",
+            ))
 
         issues.extend(self._check_trace_current_capacity())
         issues.extend(self._check_annular_ring())
@@ -206,56 +230,60 @@ class DFMEngine:
     # ------------------------------------------------------------------
 
     def _check_acid_traps(self) -> list[DFMIssue]:
-        """Detect acute-angle trace junctions that trap etchant."""
+        """Detect acute-angle trace junctions that trap etchant.
+
+        At every point where two routed segments on the same layer meet, the
+        angle is measured between the two segments' directions pointing away
+        from that point, i.e. the angle of the copper wedge. A wedge clearly
+        below 90° (under 85°, allowing for grid snapping near pads) is acute and
+        can trap etchant; a straight run (180°), a 45° bend (135°) and a right
+        angle (90°) are fine.
+        """
         issues: list[DFMIssue] = []
         traces = [t for t in self.board.traces if not t.is_ratsnest]
         if len(traces) < 2:
             return issues
 
-        # Group traces by layer
-        layer_traces: dict[str, list[TraceSegment]] = {}
+        # (layer, rounded point) -> unit vectors pointing away from the point
+        ends: dict[tuple[str, int, int], list[tuple[float, float]]] = {}
         for t in traces:
-            layer_traces.setdefault(t.layer, []).append(t)
+            dx, dy = t.end_x - t.start_x, t.end_y - t.start_y
+            length = math.hypot(dx, dy)
+            if length < 0.01:
+                continue
+            ux, uy = dx / length, dy / length
+            for (px, py), away in (((t.start_x, t.start_y), (ux, uy)),
+                                   ((t.end_x, t.end_y), (-ux, -uy))):
+                key = (t.layer, round(px * 100), round(py * 100))  # 0.01 mm
+                ends.setdefault(key, []).append(away)
 
-        for layer, lt in layer_traces.items():
-            for i in range(len(lt)):
-                for j in range(i + 1, len(lt)):
-                    a, b = lt[i], lt[j]
-                    # Check if traces share an endpoint
-                    shared = None
-                    if abs(a.end_x - b.start_x) < 0.01 and abs(a.end_y - b.start_y) < 0.01:
-                        shared = (a.end_x, a.end_y)
-                        va = (a.end_x - a.start_x, a.end_y - a.start_y)
-                        vb = (b.end_x - b.start_x, b.end_y - b.start_y)
-                    elif abs(a.end_x - b.end_x) < 0.01 and abs(a.end_y - b.end_y) < 0.01:
-                        shared = (a.end_x, a.end_y)
-                        va = (a.end_x - a.start_x, a.end_y - a.start_y)
-                        vb = (b.start_x - b.end_x, b.start_y - b.end_y)
-                    else:
-                        continue
-
-                    la = math.hypot(*va)
-                    lb = math.hypot(*vb)
-                    if la < 0.01 or lb < 0.01:
-                        continue
-                    cos_angle = (va[0] * vb[0] + va[1] * vb[1]) / (la * lb)
-                    cos_angle = max(-1.0, min(1.0, cos_angle))
-                    angle_deg = math.degrees(math.acos(cos_angle))
-
-                    if angle_deg < 45:
-                        issues.append(DFMIssue(
-                            category=DFMCategory.MANUFACTURING,
-                            severity=DFMSeverity.WARNING,
-                            code="DFM-003",
-                            title="Acid trap detected",
-                            description=(
-                                f"Trace junction at ({shared[0]:.1f}, {shared[1]:.1f}) "
-                                f"has {angle_deg:.0f}° angle — etchant may pool."
-                            ),
-                            recommendation="Use 45° or 90° trace junctions.",
-                            x_mm=shared[0],
-                            y_mm=shared[1],
-                        ))
+        for (layer, kx, ky), vectors in ends.items():
+            if len(vectors) < 2:
+                continue
+            sharpest = 180.0
+            for i in range(len(vectors)):
+                for j in range(i + 1, len(vectors)):
+                    (ax, ay), (bx, by) = vectors[i], vectors[j]
+                    cos_angle = max(-1.0, min(1.0, ax * bx + ay * by))
+                    angle = math.degrees(math.acos(cos_angle))
+                    if angle < 2.0:
+                        continue  # overlapping copper (e.g. a wire doubling into a via): no wedge
+                    sharpest = min(sharpest, angle)
+            if sharpest < _ACID_TRAP_MAX_DEG:
+                x, y = kx / 100, ky / 100
+                issues.append(DFMIssue(
+                    category=DFMCategory.MANUFACTURING,
+                    severity=DFMSeverity.WARNING,
+                    code="DFM-003",
+                    title="Acid trap detected",
+                    description=(
+                        f"Trace junction at ({x:.1f}, {y:.1f}) on {layer} "
+                        f"has a {sharpest:.0f}° angle — etchant may pool."
+                    ),
+                    recommendation="Use 45° or 90° trace junctions.",
+                    x_mm=x,
+                    y_mm=y,
+                ))
         return issues
 
     # ------------------------------------------------------------------
@@ -294,33 +322,51 @@ class DFMEngine:
     # ------------------------------------------------------------------
 
     def _check_silkscreen_over_pads(self) -> list[DFMIssue]:
-        """Detect potential silkscreen encroachment on pads.
+        """Detect silkscreen outlines that cross other components' exposed pads.
 
-        Approximation: checks if component reference position overlaps
-        any pad of same component.
+        The exported front silkscreen is a rectangle around each component,
+        kept 0.5 mm clear of its own pads (see exporter._component_silk_bounds).
+        It can still run across a neighbour's pads, where the fab clips it or
+        prints ink on solderable copper. Front-side SMD pads and all
+        through-hole pads are checked.
         """
+        from src.pcb.exporter import _component_silk_bounds
+        from src.pcb.rules import DRCEngine
+
         issues: list[DFMIssue] = []
+        reach = 0.15 / 2 + 0.05  # half the silk line width + solder-mask expansion
+        front_pads = [
+            (comp.ref, pad) for comp in self.board.components for pad in comp.pads
+            if pad.drill_mm > 0 or comp.layer == "F.Cu"
+        ]
         for comp in self.board.components:
-            # Silkscreen ref is typically at component center
-            ref_x, ref_y = comp.x_mm, comp.y_mm - 2.0  # typical offset
-            for pad in comp.pads:
-                dist = math.hypot(ref_x - pad.x_mm, ref_y - pad.y_mm)
-                if dist < pad.width_mm * 0.8:
-                    issues.append(DFMIssue(
-                        category=DFMCategory.MANUFACTURING,
-                        severity=DFMSeverity.WARNING,
-                        code="DFM-005",
-                        title="Silkscreen over pad",
-                        description=(
-                            f"Reference label for {comp.ref} may overlap "
-                            f"pad {pad.number}."
-                        ),
-                        recommendation="Move silkscreen text away from exposed copper.",
-                        refs=[comp.ref],
-                        x_mm=comp.x_mm,
-                        y_mm=comp.y_mm,
-                    ))
-                    break  # One warning per component
+            x0, y0, x1, y1 = _component_silk_bounds(comp)
+            edges = [((x0, y0), (x1, y0)), ((x1, y0), (x1, y1)),
+                     ((x1, y1), (x0, y1)), ((x0, y1), (x0, y0))]
+            hit: dict[str, Pad] = {}
+            for ref, pad in front_pads:
+                if ref == comp.ref or ref in hit:
+                    continue
+                for (ax, ay), (bx, by) in edges:
+                    line = TraceSegment(start_x=ax, start_y=ay, end_x=bx, end_y=by)
+                    if DRCEngine._segment_pad_distance(line, pad) < reach:
+                        hit[ref] = pad
+                        break
+            for ref, pad in hit.items():
+                issues.append(DFMIssue(
+                    category=DFMCategory.MANUFACTURING,
+                    severity=DFMSeverity.WARNING,
+                    code="DFM-005",
+                    title="Silkscreen over pad",
+                    description=(
+                        f"The silkscreen outline of {comp.ref} crosses pad "
+                        f"{ref}:{pad.number}."
+                    ),
+                    recommendation="Move the components apart so outlines clear exposed copper.",
+                    refs=[comp.ref, ref],
+                    x_mm=pad.x_mm,
+                    y_mm=pad.y_mm,
+                ))
         return issues
 
     # ------------------------------------------------------------------
@@ -333,16 +379,37 @@ class DFMEngine:
         min_spacing = 1.0  # mm edge-to-edge minimum for assembly
         comps = self.board.components
 
+        boxes = [placed_extent(c, margin_mm=0.0) for c in comps]
+
         for i in range(len(comps)):
             for j in range(i + 1, len(comps)):
                 a, b = comps[i], comps[j]
-                dist = math.hypot(a.x_mm - b.x_mm, a.y_mm - b.y_mm)
-                # Rough estimate: subtract component body sizes
-                body_a = self._component_body_radius(a)
-                body_b = self._component_body_radius(b)
-                edge_dist = dist - body_a - body_b
+                if a.layer != b.layer and all(p.drill_mm <= 0 for p in (*a.pads, *b.pads)):
+                    continue  # SMD parts on opposite sides cannot collide
+                (ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1) = boxes[i], boxes[j]
+                gap_x = max(bx0 - ax1, ax0 - bx1)
+                gap_y = max(by0 - ay1, ay0 - by1)
+                if gap_x < 0 and gap_y < 0:
+                    issues.append(DFMIssue(
+                        category=DFMCategory.ASSEMBLY,
+                        severity=DFMSeverity.CRITICAL,
+                        code="DFM-006",
+                        title="Components overlap",
+                        description=(
+                            f"{a.ref} and {b.ref} overlap by "
+                            f"{min(-gap_x, -gap_y):.2f}mm — their pads collide."
+                        ),
+                        recommendation="Move the components apart.",
+                        refs=[a.ref, b.ref],
+                        x_mm=(max(ax0, bx0) + min(ax1, bx1)) / 2,
+                        y_mm=(max(ay0, by0) + min(ay1, by1)) / 2,
+                    ))
+                    continue
+                # Edge-to-edge distance between the two pad outlines
+                edge_dist = (math.hypot(gap_x, gap_y) if gap_x > 0 and gap_y > 0
+                             else max(gap_x, gap_y))
 
-                if edge_dist < min_spacing and edge_dist >= 0:
+                if edge_dist < min_spacing:
                     issues.append(DFMIssue(
                         category=DFMCategory.ASSEMBLY,
                         severity=DFMSeverity.WARNING,
@@ -435,38 +502,44 @@ class DFMEngine:
         if self.board.layers < 2:
             return issues
 
-        layer_count: dict[str, int] = {}
+        # Copper area per outer layer (mm²): routed traces, SMD pads on their
+        # component's side, through-hole pads on both sides.
+        area = {"F.Cu": 0.0, "B.Cu": 0.0}
         for trace in self.board.traces:
-            if trace.is_ratsnest:
+            if trace.is_ratsnest or trace.layer not in area:
                 continue
-            layer_count[trace.layer] = layer_count.get(trace.layer, 0) + 1
-
+            length = math.hypot(trace.end_x - trace.start_x, trace.end_y - trace.start_y)
+            area[trace.layer] += length * trace.width_mm
         for comp in self.board.components:
             for pad in comp.pads:
-                layer_count[comp.layer] = layer_count.get(comp.layer, 0) + 1
+                pad_area = pad.width_mm * pad.height_mm
+                if pad.drill_mm > 0:
+                    pad_area -= math.pi * (pad.drill_mm / 2) ** 2
+                    area["F.Cu"] += pad_area
+                    area["B.Cu"] += pad_area
+                elif comp.layer in area:
+                    area[comp.layer] += pad_area
 
-        if not layer_count:
+        o = self.board.outline
+        board_area = o.width_mm * o.height_mm
+        if board_area <= 0:
             return issues
 
-        values = list(layer_count.values())
-        total = sum(values)
-        if total == 0:
-            return issues
-
-        max_layer = max(layer_count, key=layer_count.get)
-        max_pct = layer_count[max_layer] / total * 100
-
-        if max_pct > 85 and total > 10:
+        # Traces and pads cover a few percent of a board, so one-sided routing
+        # is normal; warping comes from large copper areas on one side only.
+        top, bottom = area["F.Cu"] / board_area, area["B.Cu"] / board_area
+        if abs(top - bottom) > 0.25:
+            heavy = "F.Cu" if top > bottom else "B.Cu"
             issues.append(DFMIssue(
                 category=DFMCategory.MANUFACTURING,
                 severity=DFMSeverity.INFO,
                 code="DFM-009",
                 title="Unbalanced copper distribution",
                 description=(
-                    f"{max_pct:.0f}% of copper elements on {max_layer}. "
-                    f"Unbalanced copper can cause board warping."
+                    f"Copper covers {top:.0%} of F.Cu and {bottom:.0%} of B.Cu "
+                    f"({heavy} is much heavier). Unbalanced copper can cause board warping."
                 ),
-                recommendation="Distribute traces/copper pours more evenly across layers.",
+                recommendation="Balance large copper areas, e.g. with a pour on the lighter layer.",
             ))
         return issues
 
@@ -498,9 +571,8 @@ class DFMEngine:
                     continue
                 checked.add(pair_key)
 
-                dist = math.hypot(a.x_mm - b.x_mm, a.y_mm - b.y_mm)
-                edge_dist = dist - (a.width_mm + b.width_mm) / 2
-                if edge_dist < min_gap and edge_dist >= 0:
+                edge_dist = pad_edge_gap(a, b)
+                if edge_dist < min_gap - 1e-6 and edge_dist >= 0:
                     issues.append(DFMIssue(
                         category=DFMCategory.ASSEMBLY,
                         severity=DFMSeverity.WARNING,
@@ -592,21 +664,6 @@ class DFMEngine:
                     recommendation="Add serpentine tuning to shorter net.",
                 ))
         return issues
-
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _component_body_radius(comp: PlacedComponent) -> float:
-        """Estimate component body radius from pad positions."""
-        if not comp.pads:
-            return 2.0  # default estimate
-        max_dist = 0.0
-        for pad in comp.pads:
-            dist = math.hypot(pad.x_mm - comp.x_mm, pad.y_mm - comp.y_mm)
-            max_dist = max(max_dist, dist)
-        return max_dist + 0.5  # add body margin
 
 
 # ======================================================================

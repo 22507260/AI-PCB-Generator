@@ -657,9 +657,16 @@ class _PCBGraphicsView(QGraphicsView):
             outline_pen.setJoinStyle(Qt.PenJoinStyle.MiterJoin)
             self._scene.addRect(QRectF(bx, by, bw, bh), outline_pen)
 
-        # ── Traces (solid copper, no dashed ratsnest) ──
+        # ── Traces (solid copper; unrouted guides as thin dashed lines) ──
         for trace in board.traces:
             if trace.layer not in visible_layers:
+                continue
+            if trace.is_ratsnest:
+                guide = QPen(QColor(200, 200, 200, 160), 1.0)
+                guide.setStyle(Qt.PenStyle.DashLine)
+                guide.setCosmetic(True)
+                self._scene.addLine(trace.start_x * scale, trace.start_y * scale,
+                                    trace.end_x * scale, trace.end_y * scale, guide)
                 continue
             color = QColor(_LAYER_COLORS.get(trace.layer, _LAYER_COLORS["F.Cu"]))
             alpha = _LAYER_ALPHA.get(trace.layer, 210)
@@ -707,8 +714,9 @@ class _PCBGraphicsView(QGraphicsView):
                 continue
 
             for pad in comp.pads:
-                w = pad.width_mm * scale
-                h = pad.height_mm * scale
+                pw_mm, ph_mm = pad.world_size()
+                w = pw_mm * scale
+                h = ph_mm * scale
                 px = pad.x_mm * scale
                 py = pad.y_mm * scale
 

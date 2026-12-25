@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from src.pcb.generator import Board, Pad, TraceSegment, Via
+from src.pcb.generator import Board, Pad, TraceSegment, Via, pad_edge_gap, rotate_local
 from src.utils.logger import get_logger
 
 log = get_logger("pcb.rules")
@@ -41,9 +41,11 @@ class DRCEngine:
         self._check_trace_width()
         self._check_clearance_pad_to_pad()
         self._check_clearance_trace_to_pad()
+        self._check_clearance_trace_to_trace()
         self._check_via_drill()
         self._check_board_boundary()
         self._check_unconnected_pads()
+        self._check_routing_complete()
 
         if self.violations:
             log.warning("DRC found %d violation(s).", len(self.violations))
@@ -87,9 +89,7 @@ class DRCEngine:
                 if a.component_ref == b.component_ref:
                     continue  # Same component — handled by footprint
 
-                dist = math.hypot(a.x_mm - b.x_mm, a.y_mm - b.y_mm)
-                # Approximate edge-to-edge distance
-                edge_dist = dist - (a.width_mm + b.width_mm) / 2
+                edge_dist = pad_edge_gap(a, b)
                 if edge_dist < min_clr - 1e-6:
                     self.violations.append(DRCViolation(
                         rule="pad_clearance",
@@ -105,21 +105,21 @@ class DRCEngine:
     def _check_clearance_trace_to_pad(self) -> None:
         """Check clearance between routed traces and pads of different nets."""
         min_clr = self.board.constraints.min_clearance_mm
+        pad_layer = {
+            id(pad): comp.layer for comp in self.board.components for pad in comp.pads
+        }
         pads = self.board.get_all_pads()
 
         for trace in self.board.traces:
             if trace.is_ratsnest:
                 continue  # Skip unrouted guide lines
             for pad in pads:
-                if pad.net_name == trace.net_name:
+                if pad.net_name and pad.net_name == trace.net_name:
                     continue
-                # Distance from pad center to trace line segment
-                dist = self._point_to_segment_distance(
-                    pad.x_mm, pad.y_mm,
-                    trace.start_x, trace.start_y,
-                    trace.end_x, trace.end_y,
-                )
-                edge_dist = dist - pad.width_mm / 2 - trace.width_mm / 2
+                # SMD pads only exist on their component's layer
+                if pad.drill_mm <= 0 and pad_layer.get(id(pad), "F.Cu") != trace.layer:
+                    continue
+                edge_dist = self._segment_pad_distance(trace, pad) - trace.width_mm / 2
                 if edge_dist < min_clr - 1e-6:
                     self.violations.append(DRCViolation(
                         rule="trace_pad_clearance",
@@ -131,6 +131,119 @@ class DRCEngine:
                         x_mm=pad.x_mm,
                         y_mm=pad.y_mm,
                     ))
+
+    def _check_routing_complete(self) -> None:
+        """Say so when nets have no routed copper: trace checks then cover nothing."""
+        unrouted = self.board.unrouted_nets()
+        if not unrouted:
+            return
+        shown = ", ".join(unrouted[:5]) + (" …" if len(unrouted) > 5 else "")
+        self.violations.append(DRCViolation(
+            rule="unrouted",
+            message=(
+                f"{len(unrouted)} net(s) not routed ({shown}); trace clearance and "
+                "width checks only cover routed copper."
+            ),
+            severity="warning",
+        ))
+
+    def _check_clearance_trace_to_trace(self) -> None:
+        """Check clearance between routed traces of different nets on the same layer."""
+        min_clr = self.board.constraints.min_clearance_mm
+        traces = [t for t in self.board.traces if not t.is_ratsnest]
+
+        for i in range(len(traces)):
+            a = traces[i]
+            for j in range(i + 1, len(traces)):
+                b = traces[j]
+                if a.layer != b.layer or (a.net_name and a.net_name == b.net_name):
+                    continue
+                gap = self._segment_distance(a, b) - (a.width_mm + b.width_mm) / 2
+                if gap < min_clr - 1e-6:
+                    self.violations.append(DRCViolation(
+                        rule="trace_clearance",
+                        message=(
+                            f"Trace (net={a.net_name}) ↔ Trace (net={b.net_name}) on {a.layer} "
+                            f"clearance {gap:.3f}mm < {min_clr:.3f}mm"
+                        ),
+                        severity="error",
+                        x_mm=(a.start_x + a.end_x + b.start_x + b.end_x) / 4,
+                        y_mm=(a.start_y + a.end_y + b.start_y + b.end_y) / 4,
+                    ))
+
+    @classmethod
+    def _segment_distance(cls, a: TraceSegment, b: TraceSegment) -> float:
+        """Shortest distance between two trace centrelines (0 if they cross)."""
+        p1, p2 = (a.start_x, a.start_y), (a.end_x, a.end_y)
+        q1, q2 = (b.start_x, b.start_y), (b.end_x, b.end_y)
+        if cls._segments_intersect(p1, p2, q1, q2):
+            return 0.0
+        return min(
+            cls._point_to_segment_distance(*p1, *q1, *q2),
+            cls._point_to_segment_distance(*p2, *q1, *q2),
+            cls._point_to_segment_distance(*q1, *p1, *p2),
+            cls._point_to_segment_distance(*q2, *p1, *p2),
+        )
+
+    @classmethod
+    def _segment_pad_distance(cls, trace: TraceSegment, pad: Pad) -> float:
+        """Distance from a trace centreline to a pad's copper edge (0 if it touches).
+
+        Every pad shape is a rounded rectangle in the pad's own frame: rect
+        (corner radius 0), roundrect (0.25 × the short side, as exported to
+        KiCad), oval (half the short side) and circle (half the width). The
+        distance is taken to the inner rectangle (shrunk by that radius) and
+        the radius subtracted, so rounded corners are not treated as square.
+        """
+        w, h = pad.width_mm, pad.height_mm or pad.width_mm
+        short = min(w, h)
+        radius = {"circle": w / 2, "oval": short / 2, "roundrect": 0.25 * short}.get(pad.shape, 0.0)
+        if pad.shape == "circle":
+            w = h = 2 * radius
+        # Segment end points in the pad's unrotated frame, centred on the pad
+        p1 = rotate_local(trace.start_x - pad.x_mm, trace.start_y - pad.y_mm, -pad.rotation_deg)
+        p2 = rotate_local(trace.end_x - pad.x_mm, trace.end_y - pad.y_mm, -pad.rotation_deg)
+        hw, hh = max(w / 2 - radius, 0.0), max(h / 2 - radius, 0.0)
+        return max(0.0, cls._segment_box_distance(p1, p2, -hw, -hh, hw, hh) - radius)
+
+    @classmethod
+    def _segment_box_distance(cls, p1, p2, x0, y0, x1, y1) -> float:
+        """Distance from segment p1–p2 to an axis-aligned box (which may be a line or a point)."""
+
+        def inside(p):
+            return x0 <= p[0] <= x1 and y0 <= p[1] <= y1
+
+        corners = [(x0, y0), (x1, y0), (x1, y1), (x0, y1)]
+        edges = list(zip(corners, corners[1:] + corners[:1]))
+        if inside(p1) or inside(p2) or any(cls._segments_intersect(p1, p2, e1, e2) for e1, e2 in edges):
+            return 0.0
+
+        def point_box(p):
+            dx = max(x0 - p[0], 0.0, p[0] - x1)
+            dy = max(y0 - p[1], 0.0, p[1] - y1)
+            return math.hypot(dx, dy)
+
+        return min(
+            point_box(p1), point_box(p2),
+            *(cls._point_to_segment_distance(cx, cy, *p1, *p2) for cx, cy in corners),
+        )
+
+    @staticmethod
+    def _segments_intersect(p1, p2, q1, q2) -> bool:
+        def orient(a, b, c):
+            v = (b[0] - a[0]) * (c[1] - a[1]) - (b[1] - a[1]) * (c[0] - a[0])
+            return 0 if abs(v) < 1e-12 else (1 if v > 0 else -1)
+
+        def on_segment(a, b, c):
+            return (min(a[0], b[0]) - 1e-12 <= c[0] <= max(a[0], b[0]) + 1e-12
+                    and min(a[1], b[1]) - 1e-12 <= c[1] <= max(a[1], b[1]) + 1e-12)
+
+        o1, o2 = orient(p1, p2, q1), orient(p1, p2, q2)
+        o3, o4 = orient(q1, q2, p1), orient(q1, q2, p2)
+        if o1 != o2 and o3 != o4:
+            return True
+        return ((o1 == 0 and on_segment(p1, p2, q1)) or (o2 == 0 and on_segment(p1, p2, q2))
+                or (o3 == 0 and on_segment(q1, q2, p1)) or (o4 == 0 and on_segment(q1, q2, p2)))
 
     def _check_via_drill(self) -> None:
         """Ensure via drills are within tolerance."""

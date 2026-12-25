@@ -277,3 +277,43 @@ class TestDFMScore:
             code="T", title="t", description="d",
         )] * 10  # 10×15 = 150 deduction
         assert compute_dfm_score(issues) == 0
+
+
+class TestDFM003:
+    """Acid traps: the copper wedge between two segments meeting at a point."""
+
+    @staticmethod
+    def _issues(*segments):
+        traces = [TraceSegment(net_name="N", start_x=a, start_y=b, end_x=c, end_y=d)
+                  for a, b, c, d in segments]
+        return DFMEngine(_make_board(traces=traces))._check_acid_traps()
+
+    def test_straight_continuation_is_fine(self):
+        assert self._issues((0, 0, 1, 0), (1, 0, 2, 0)) == []
+
+    def test_45_degree_bend_and_right_angle_are_fine(self):
+        assert self._issues((0, 0, 5, 0), (5, 0, 8, 3)) == []      # 135° wedge
+        assert self._issues((0, 0, 5, 0), (5, 0, 5, 5)) == []      # 90° wedge
+        assert self._issues((0, 0, 5, 0), (5, 0, 4.9, 5)) == []    # ~89° (grid snap)
+
+    def test_hairpin_is_flagged(self):
+        issues = self._issues((0, 0, 10, 0), (10, 0, 0, 1))
+        assert len(issues) == 1 and issues[0].code == "DFM-003"
+        assert (issues[0].x_mm, issues[0].y_mm) == (10, 0)
+
+    @pytest.mark.parametrize("a,b", [
+        ((0, 0, 10, 0), (0, 0, 10, 2)),    # start-start
+        ((10, 0, 0, 0), (0, 0, 10, 2)),    # end-start
+        ((0, 0, 10, 0), (10, 2, 0, 0)),    # start-end
+        ((10, 0, 0, 0), (10, 2, 0, 0)),    # end-end
+    ])
+    def test_acute_wedge_found_for_every_endpoint_pairing(self, a, b):
+        assert len(self._issues(a, b)) == 1
+
+    def test_other_layer_and_unrouted_guides_ignored(self):
+        traces = [
+            TraceSegment(net_name="N", start_x=0, start_y=0, end_x=10, end_y=0, layer="F.Cu"),
+            TraceSegment(net_name="N", start_x=0, start_y=0, end_x=10, end_y=1, layer="B.Cu"),
+            TraceSegment(net_name="N", start_x=0, start_y=0, end_x=10, end_y=1, is_ratsnest=True),
+        ]
+        assert DFMEngine(_make_board(traces=traces))._check_acid_traps() == []

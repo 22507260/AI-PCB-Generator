@@ -52,7 +52,8 @@ def test_through_holes_are_open_in_both_board_and_pads():
 def test_component_rotation_origin_and_back_side(layer, z):
     comp = PlacedComponent(x_mm=20, y_mm=10, rotation_deg=90, layer=layer)
     transformed = component_transform(comp, (2, 0, 3), 1.6)
-    assert transformed == pytest.approx((20, -12, z))
+    # KiCad convention: +90 turns local +X to point up the board (Y-up: +Y).
+    assert transformed == pytest.approx((20, -8, z))
     # Asymmetric model origin is retained; bbox centering would break this.
     assert component_transform(comp, (0, 0, 0), 1.6) == pytest.approx(
         (20, -10, -1.6 if layer == "B.Cu" else 0)

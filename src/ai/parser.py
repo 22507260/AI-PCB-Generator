@@ -43,6 +43,7 @@ class CircuitValidator:
 
         self._check_power_nets()
         self._check_bypass_caps()
+        self._check_packages()
         self._assign_positions()
 
         if self.warnings:
@@ -223,6 +224,25 @@ class CircuitValidator:
                 ValidationWarning("No power supply net found (VCC/VDD/VIN).")
             )
 
+    def _check_packages(self) -> None:
+        """Note components whose package has no built-in pad geometry."""
+        from src.pcb import footprints
+
+        for comp in self.spec.components:
+            if comp.footprint and comp.footprint.pads:
+                continue
+            fp_name = comp.footprint.name if comp.footprint else ""
+            if footprints.lookup(comp.package or "", fp_name, len(comp.pins) or 2) is None:
+                self.warnings.append(
+                    ValidationWarning(
+                        f"{comp.ref}: no built-in pad geometry for package "
+                        f"'{comp.package or fp_name or '?'}' with {len(comp.pins)} pins — "
+                        "generic through-hole pads will be used; check the footprint "
+                        "before ordering boards.",
+                        severity="info",
+                    )
+                )
+
     def _check_bypass_caps(self) -> None:
         """Warn if ICs exist without nearby bypass capacitors."""
         ic_refs = {
@@ -250,22 +270,49 @@ class CircuitValidator:
                     )
 
     def _assign_positions(self) -> None:
-        """Auto-assign grid positions to components that have x=0, y=0."""
+        """Place components that have x=0, y=0 in rows, sized by their footprints.
+
+        Each component's pad extent (with its rotation) decides its slot, with a
+        3 mm gap, so large parts can no longer overlap their neighbours as on
+        the old fixed 25 mm grid. Rows start below any already-placed parts.
+        """
+        from src.pcb.generator import component_extent
+
         unplaced = [c for c in self.spec.components if c.x_mm == 0 and c.y_mm == 0]
         if not unplaced:
             return
 
-        cols = max(3, int(len(unplaced) ** 0.5) + 1)
-        spacing = 25.0  # mm between component centers
+        gap = 3.0
         margin = 10.0
+        extents = {c.ref: component_extent(c) for c in unplaced}
 
-        for i, comp in enumerate(unplaced):
-            col = i % cols
-            row = i // cols
-            comp.x_mm = margin + col * spacing
-            comp.y_mm = margin + row * spacing
+        # Start below anything that is already placed
+        top = margin
+        for comp in self.spec.components:
+            if comp.ref in extents:
+                continue
+            _, _, _, max_y = component_extent(comp)
+            top = max(top, comp.y_mm + max_y + gap)
 
-        log.info("Auto-placed %d components on a %d-column grid.", len(unplaced), cols)
+        area = sum((e[2] - e[0] + gap) * (e[3] - e[1] + gap) for e in extents.values())
+        widest = max(e[2] - e[0] for e in extents.values())
+        row_width = max(60.0, widest, 1.3 * area ** 0.5)
+
+        x = margin
+        row_height = 0.0
+        for comp in unplaced:
+            min_x, min_y, max_x, max_y = extents[comp.ref]
+            width, height = max_x - min_x, max_y - min_y
+            if x > margin and x + width > margin + row_width:
+                x = margin
+                top += row_height + gap
+                row_height = 0.0
+            comp.x_mm = round(x - min_x, 3)
+            comp.y_mm = round(top - min_y, 3)
+            x += width + gap
+            row_height = max(row_height, height)
+
+        log.info("Auto-placed %d components in rows %.0f mm wide.", len(unplaced), row_width)
 
 
 def validate_circuit(spec: CircuitSpec) -> tuple[CircuitSpec, list[ValidationWarning]]:
