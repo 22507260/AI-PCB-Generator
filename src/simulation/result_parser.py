@@ -65,10 +65,13 @@ def parse_raw_file(path: str, config: AnalysisConfig) -> SimulationResult:
     var_names: list[str] = []
     var_types: list[str] = []
     is_complex = False
+    plotname = ""
 
     for line in header_text.splitlines():
         line_s = line.strip()
-        if line_s.startswith("No. Variables:"):
+        if line_s.startswith("Plotname:"):
+            plotname = line_s.split(":", 1)[1].strip()
+        elif line_s.startswith("No. Variables:"):
             n_vars = int(line_s.split(":", 1)[1].strip())
         elif line_s.startswith("No. Points:"):
             n_points = int(line_s.split(":", 1)[1].strip())
@@ -90,7 +93,9 @@ def parse_raw_file(path: str, config: AnalysisConfig) -> SimulationResult:
             success=False, error_message="No data in raw file",
         )
 
-    # Parse binary data
+    is_op = config.analysis_type == "op" or "operating point" in plotname.lower()
+
+    # Parse data into a (points × vars) array of real or complex values
     if is_binary:
         doubles_per_point = n_vars * (2 if is_complex else 1)
         expected_bytes = n_points * doubles_per_point * 8
@@ -106,41 +111,68 @@ def parse_raw_file(path: str, config: AnalysisConfig) -> SimulationResult:
 
         all_values = struct.unpack(f"<{n_points * doubles_per_point}d", data_blob[:n_points * doubles_per_point * 8])
         data = np.array(all_values).reshape(n_points, doubles_per_point)
-
         if is_complex:
-            # Complex data: real, imag pairs
-            signals: dict[str, WaveformData] = {}
-            for i, name in enumerate(var_names):
-                real = data[:, i * 2]
-                imag = data[:, i * 2 + 1]
-                magnitude = np.sqrt(real**2 + imag**2)
-                phase = np.degrees(np.arctan2(imag, real))
-                signals[f"{name}_mag"] = WaveformData(name=f"|{name}|", unit="", values=magnitude)
-                signals[f"{name}_phase"] = WaveformData(name=f"∠{name}", unit="°", values=phase)
+            data = data[:, 0::2] + 1j * data[:, 1::2]
+    else:
+        result = _parse_ascii_values(data_blob.decode("utf-8", errors="replace"),
+                                     var_names, var_types, n_vars, n_points, config)
+        if not is_op or not result.success:
+            return result
+        values = [result.x_axis.values[0]] + [w.values[0] for w in result.signals.values()]
+        return _operating_point_result(var_names, values)
 
-            x_axis = WaveformData(name=var_names[0], unit=_unit_for(var_types[0]), values=data[:, 0])
-            return SimulationResult(
-                analysis_type=config.analysis_type, success=True,
-                x_axis=x_axis, signals=signals,
+    if is_op:
+        return _operating_point_result(var_names, list(data[0].real))
+    return _sweep_result(var_names, var_types, data, config, is_complex)
+
+
+def _operating_point_result(var_names: list[str], values: list[float]) -> SimulationResult:
+    """Build an operating point from a single-point plot (every variable is a value)."""
+    op = OperatingPoint()
+    for name, value in zip(var_names, values):
+        lower = name.lower()
+        m = re.match(r"^v\((.+)\)$", lower)
+        if m:
+            op.node_voltages[name[2:-1]] = float(value)
+        elif lower.startswith("i(") or lower.endswith("#branch"):
+            source = name[2:-1] if lower.startswith("i(") else name[: -len("#branch")]
+            op.branch_currents[source] = float(value)
+        elif lower not in ("time", "frequency", "v-sweep", "i-sweep"):
+            op.node_voltages[name] = float(value)
+    success = bool(op.node_voltages or op.branch_currents)
+    return SimulationResult(
+        analysis_type="op", success=success, operating_point=op,
+        error_message="" if success else "No operating point data found in output",
+    )
+
+
+def _sweep_result(var_names, var_types, data, config, is_complex) -> SimulationResult:
+    """Build a sweep result: variable 0 is the x axis, the rest are signals."""
+    x_name, x_unit = var_names[0], _unit_for(var_types[0])
+    if config.analysis_type == "dc" and config.dc_source:
+        # ngspice calls the swept variable "v-sweep"; match the built-in solver
+        x_name, x_unit = config.dc_source, x_unit or "V"
+    x_axis = WaveformData(name=x_name, unit=x_unit, values=np.asarray(data[:, 0].real))
+    signals: dict[str, WaveformData] = {}
+    for i in range(1, len(var_names)):
+        name = var_names[i]
+        column = data[:, i]
+        if is_complex:
+            # Same names and units as the built-in solver: magnitude in dB, phase in degrees
+            magnitude = np.abs(column)
+            signals[f"|{name}|"] = WaveformData(
+                name=f"|{name}|", unit="dB",
+                values=20 * np.log10(np.maximum(magnitude, 1e-15)),
+            )
+            signals[f"∠{name}"] = WaveformData(
+                name=f"∠{name}", unit="°", values=np.degrees(np.angle(column)),
             )
         else:
-            signals = {}
-            x_data = data[:, 0]
-            x_axis = WaveformData(name=var_names[0], unit=_unit_for(var_types[0]), values=x_data)
-
-            for i in range(1, n_vars):
-                name = var_names[i] if i < len(var_names) else f"v{i}"
-                unit = _unit_for(var_types[i]) if i < len(var_types) else "V"
-                signals[name] = WaveformData(name=name, unit=unit, values=data[:, i])
-
-            return SimulationResult(
-                analysis_type=config.analysis_type, success=True,
-                x_axis=x_axis, signals=signals,
-            )
-    else:
-        # ASCII values format
-        return _parse_ascii_values(data_blob.decode("utf-8", errors="replace"),
-                                   var_names, var_types, n_vars, n_points, config)
+            unit = _unit_for(var_types[i]) if i < len(var_types) else "V"
+            signals[name] = WaveformData(name=name, unit=unit, values=np.asarray(column))
+    return SimulationResult(
+        analysis_type=config.analysis_type, success=True, x_axis=x_axis, signals=signals,
+    )
 
 
 def _parse_ascii_values(
