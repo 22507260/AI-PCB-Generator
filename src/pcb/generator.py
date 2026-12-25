@@ -143,6 +143,12 @@ class Board:
     vias: list[Via] = field(default_factory=list)
     constraints: DesignConstraints = field(default_factory=DesignConstraints)
 
+    def unrouted_nets(self) -> list[str]:
+        """Nets with two or more pads but no routed copper (only guide lines)."""
+        routed = {t.net_name for t in self.traces if not t.is_ratsnest}
+        return [n for n in self.get_net_names()
+                if n not in routed and len(self.get_pads_for_net(n)) >= 2]
+
     def get_all_pads(self) -> list[Pad]:
         pads = []
         for comp in self.components:

@@ -45,6 +45,7 @@ class DRCEngine:
         self._check_via_drill()
         self._check_board_boundary()
         self._check_unconnected_pads()
+        self._check_routing_complete()
 
         if self.violations:
             log.warning("DRC found %d violation(s).", len(self.violations))
@@ -130,6 +131,21 @@ class DRCEngine:
                         x_mm=pad.x_mm,
                         y_mm=pad.y_mm,
                     ))
+
+    def _check_routing_complete(self) -> None:
+        """Say so when nets have no routed copper: trace checks then cover nothing."""
+        unrouted = self.board.unrouted_nets()
+        if not unrouted:
+            return
+        shown = ", ".join(unrouted[:5]) + (" …" if len(unrouted) > 5 else "")
+        self.violations.append(DRCViolation(
+            rule="unrouted",
+            message=(
+                f"{len(unrouted)} net(s) not routed ({shown}); trace clearance and "
+                "width checks only cover routed copper."
+            ),
+            severity="warning",
+        ))
 
     def _check_clearance_trace_to_trace(self) -> None:
         """Check clearance between routed traces of different nets on the same layer."""
