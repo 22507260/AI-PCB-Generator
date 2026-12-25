@@ -245,155 +245,177 @@ class FreeroutingRouter:
 # ======================================================================
 
 def _maze_route(board: Board) -> Board:
-    """Route all nets using an A* grid-based maze router.
+    """Route all nets on one copper layer with an A* grid router.
 
-    Creates a uniform grid over the board area, marks pad/via obstacles,
-    and routes each net point-to-point using A* search. Already-routed
-    traces become obstacles for subsequent nets.
+    Each grid cell records which nets' copper (pads and routed traces, grown
+    by clearance and half a trace width) covers it. A cell is blocked for a
+    net only if another net covers it, so routes can always leave and enter
+    their own pads. Connections that cannot be routed are left as unrouted
+    guide lines (``is_ratsnest=True``) and logged, never drawn as copper.
     """
     o = board.outline
     clearance = board.constraints.clearance_mm
-    trace_w = board.constraints.trace_width_mm
+    default_w = board.constraints.trace_width_mm
 
-    # Grid resolution — balance between quality and performance
-    grid_step = max(trace_w, clearance, 0.25)
+    # Keep each net's width (power nets are generated wider than signal nets).
+    net_width: dict[str, float] = {}
+    for t in board.traces:
+        if t.net_name:
+            net_width[t.net_name] = max(net_width.get(t.net_name, 0.0), t.width_mm)
 
-    # Grid dimensions
-    cols = max(1, int(math.ceil(o.width_mm / grid_step)))
-    rows = max(1, int(math.ceil(o.height_mm / grid_step)))
+    # Widest trace any net will use: keep-outs must clear it, not just the default.
+    max_w = max([default_w, *net_width.values()])
 
-    # Clamp grid to reasonable size to prevent memory issues
+    grid_step = max(min(default_w, clearance), 0.1)
+    cols = max(1, int(math.ceil(o.width_mm / grid_step)) + 1)
+    rows = max(1, int(math.ceil(o.height_mm / grid_step)) + 1)
     MAX_CELLS = 500_000
     if cols * rows > MAX_CELLS:
-        scale = math.sqrt(MAX_CELLS / (cols * rows))
-        grid_step = grid_step / scale
-        cols = max(1, int(math.ceil(o.width_mm / grid_step)))
-        rows = max(1, int(math.ceil(o.height_mm / grid_step)))
-
+        grid_step *= math.sqrt(cols * rows / MAX_CELLS)
+        cols = max(1, int(math.ceil(o.width_mm / grid_step)) + 1)
+        rows = max(1, int(math.ceil(o.height_mm / grid_step)) + 1)
     log.info("A* router: grid %d×%d (step=%.3fmm)", cols, rows, grid_step)
 
-    # Obstacle grid (False = free, True = blocked)
-    blocked: set[tuple[int, int]] = set()
-
-    def _mm_to_grid(x_mm: float, y_mm: float) -> tuple[int, int]:
+    def to_grid(x_mm: float, y_mm: float) -> tuple[int, int]:
         gc = int(round((x_mm - o.x_mm) / grid_step))
         gr = int(round((y_mm - o.y_mm) / grid_step))
         return (max(0, min(gc, cols - 1)), max(0, min(gr, rows - 1)))
 
-    def _grid_to_mm(gc: int, gr: int) -> tuple[float, float]:
-        return (o.x_mm + gc * grid_step, o.y_mm + gr * grid_step)
+    def to_mm(cell: tuple[int, int]) -> tuple[float, float]:
+        return (o.x_mm + cell[0] * grid_step, o.y_mm + cell[1] * grid_step)
 
-    def _mark_blocked(cx: float, cy: float, radius_mm: float) -> None:
-        """Block grid cells around a coordinate."""
-        r_cells = int(math.ceil(radius_mm / grid_step))
-        gc, gr = _mm_to_grid(cx, cy)
-        for di in range(-r_cells, r_cells + 1):
-            for dj in range(-r_cells, r_cells + 1):
-                ni, nj = gc + di, gr + dj
-                if 0 <= ni < cols and 0 <= nj < rows:
-                    blocked.add((ni, nj))
+    # cell -> nets whose copper keeps other nets' trace centrelines out of it
+    owners: dict[tuple[int, int], set[str]] = {}
 
-    # Mark component pad obstacles (pads that aren't being routed)
-    pad_radius = max(0.4, trace_w)
+    def claim_box(owner: str, cx: float, cy: float, half_w: float, half_h: float) -> None:
+        c0, r0 = to_grid(cx - half_w, cy - half_h)
+        c1, r1 = to_grid(cx + half_w, cy + half_h)
+        for gc in range(c0, c1 + 1):
+            for gr in range(r0, r1 + 1):
+                x, y = to_mm((gc, gr))
+                if abs(x - cx) <= half_w + 1e-9 and abs(y - cy) <= half_h + 1e-9:
+                    owners.setdefault((gc, gr), set()).add(owner)
+
+    def claim_segment(owner: str, x1: float, y1: float, x2: float, y2: float, keep: float) -> None:
+        c0, r0 = to_grid(min(x1, x2) - keep, min(y1, y2) - keep)
+        c1, r1 = to_grid(max(x1, x2) + keep, max(y1, y2) + keep)
+        for gc in range(c0, c1 + 1):
+            for gr in range(r0, r1 + 1):
+                x, y = to_mm((gc, gr))
+                if _point_segment_distance(x, y, x1, y1, x2, y2) <= keep + 1e-9:
+                    owners.setdefault((gc, gr), set()).add(owner)
+
+    def blocked_for(net: str):
+        def is_blocked(cell: tuple[int, int]) -> bool:
+            nets = owners.get(cell)
+            return bool(nets) and any(n != net for n in nets)
+        return is_blocked
+
+    # Pads: another net's trace centreline must stay clearance + half its width
+    # away from the pad edge. Unconnected pads get a unique owner.
     for comp in board.components:
-        for pad in comp.pads:
-            _mark_blocked(pad.x_mm, pad.y_mm, pad_radius)
+        for i, pad in enumerate(comp.pads):
+            owner = pad.net_name or f"\0{comp.ref}:{pad.number}:{i}"
+            pw, ph = pad.world_size()
+            keep = clearance + max_w / 2
+            claim_box(owner, pad.x_mm, pad.y_mm, pw / 2 + keep, ph / 2 + keep)
 
-    # Gather nets
-    net_names = board.get_net_names()
-    routed_traces: list[TraceSegment] = []
-
-    for net_name in net_names:
+    routed: list[TraceSegment] = []
+    unrouted = 0
+    for net_name in board.get_net_names():
         pads = board.get_pads_for_net(net_name)
         if len(pads) < 2:
             continue
+        width = net_width.get(net_name, default_w)
+        layer = "F.Cu"
+        is_blocked = blocked_for(net_name)
 
-        # Temporarily unblock pads in this net
-        net_cells: list[tuple[int, int]] = []
-        for pad in pads:
-            gc_p, gr_p = _mm_to_grid(pad.x_mm, pad.y_mm)
-            net_cells.append((gc_p, gr_p))
-            blocked.discard((gc_p, gr_p))
+        # Connect pads one by one to the nearest pad already in the tree.
+        tree = [pads[0]]
+        remaining = pads[1:]
+        while remaining:
+            target = min(remaining, key=lambda p: min(
+                math.hypot(p.x_mm - q.x_mm, p.y_mm - q.y_mm) for q in tree))
+            source = min(tree, key=lambda q: math.hypot(target.x_mm - q.x_mm, target.y_mm - q.y_mm))
+            remaining.remove(target)
+            tree.append(target)
 
-        # Route star pattern: connect all pads to the first pad
-        start_cell = net_cells[0]
-        layer = pads[0].layer if hasattr(pads[0], 'layer') else "F.Cu"
-        comp_layer = None
-        for comp in board.components:
-            if any(p.component_ref == comp.ref for p in pads):
-                comp_layer = comp.layer
-                break
-        if comp_layer:
-            layer = comp_layer
-
-        for i in range(1, len(net_cells)):
-            path = _astar(start_cell, net_cells[i], blocked, cols, rows)
-            if path and len(path) >= 2:
-                # Convert path to trace segments
-                for j in range(len(path) - 1):
-                    x1, y1 = _grid_to_mm(path[j][0], path[j][1])
-                    x2, y2 = _grid_to_mm(path[j + 1][0], path[j + 1][1])
-                    routed_traces.append(TraceSegment(
-                        start_x=x1, start_y=y1,
-                        end_x=x2, end_y=y2,
-                        width_mm=trace_w,
-                        layer=layer,
-                        net_name=net_name,
+            path = _astar(to_grid(source.x_mm, source.y_mm), to_grid(target.x_mm, target.y_mm),
+                          is_blocked, cols, rows)
+            if len(path) >= 2:
+                points = [(source.x_mm, source.y_mm)] + [to_mm(c) for c in path[1:-1]] \
+                    + [(target.x_mm, target.y_mm)]
+                for (x1, y1), (x2, y2) in zip(points, points[1:]):
+                    if abs(x1 - x2) < 1e-9 and abs(y1 - y2) < 1e-9:
+                        continue
+                    routed.append(TraceSegment(
+                        net_name=net_name, start_x=x1, start_y=y1, end_x=x2, end_y=y2,
+                        width_mm=width, layer=layer,
                     ))
-                # Block routed path cells (with trace clearance)
-                for cell in path:
-                    r = int(math.ceil((trace_w + clearance) / grid_step))
-                    for di in range(-r, r + 1):
-                        for dj in range(-r, r + 1):
-                            ni, nj = cell[0] + di, cell[1] + dj
-                            if 0 <= ni < cols and 0 <= nj < rows:
-                                blocked.add((ni, nj))
+                    # Keep other nets' centrelines clearance + both half-widths away.
+                    claim_segment(net_name, x1, y1, x2, y2, width / 2 + clearance + max_w / 2)
+            elif path:  # source and target share a grid cell
+                routed.append(TraceSegment(
+                    net_name=net_name, start_x=source.x_mm, start_y=source.y_mm,
+                    end_x=target.x_mm, end_y=target.y_mm, width_mm=width, layer=layer,
+                ))
             else:
-                # Direct connection as fallback (ratsnest style)
-                x1, y1 = _grid_to_mm(start_cell[0], start_cell[1])
-                x2, y2 = _grid_to_mm(net_cells[i][0], net_cells[i][1])
-                routed_traces.append(TraceSegment(
-                    start_x=x1, start_y=y1,
-                    end_x=x2, end_y=y2,
-                    width_mm=trace_w,
-                    layer=layer,
-                    net_name=net_name,
+                unrouted += 1
+                log.warning(
+                    "A* router: no path for net %s (%s:%s → %s:%s); left unrouted.",
+                    net_name, source.component_ref, source.number,
+                    target.component_ref, target.number,
+                )
+                routed.append(TraceSegment(
+                    net_name=net_name, start_x=source.x_mm, start_y=source.y_mm,
+                    end_x=target.x_mm, end_y=target.y_mm, width_mm=width, layer=layer,
+                    is_ratsnest=True,
                 ))
 
-        # Re-block net pad cells for other nets
-        for cell in net_cells:
-            blocked.add(cell)
-
-    board.traces = routed_traces
-    log.info("A* router complete: %d trace segments for %d nets.",
-             len(routed_traces), len(net_names))
+    board.traces = routed
+    log.info(
+        "A* router complete: %d trace segments, %d unrouted connection(s).",
+        sum(not t.is_ratsnest for t in routed), unrouted,
+    )
     return board
+
+
+def _point_segment_distance(px: float, py: float,
+                            x1: float, y1: float, x2: float, y2: float) -> float:
+    dx, dy = x2 - x1, y2 - y1
+    length_sq = dx * dx + dy * dy
+    if length_sq == 0:
+        return math.hypot(px - x1, py - y1)
+    t = max(0.0, min(1.0, ((px - x1) * dx + (py - y1) * dy) / length_sq))
+    return math.hypot(px - (x1 + t * dx), py - (y1 + t * dy))
 
 
 def _astar(
     start: tuple[int, int],
     goal: tuple[int, int],
-    blocked: set[tuple[int, int]],
+    is_blocked,
     cols: int,
     rows: int,
 ) -> list[tuple[int, int]]:
     """A* pathfinding on a 2D grid.
 
-    Returns a list of (col, row) cells from start to goal, or empty list
-    if no path exists. Uses 8-directional movement.
+    *is_blocked* is a predicate on (col, row) cells. Returns the simplified
+    list of cells from start to goal, or an empty list if no path exists.
+    Uses 8-directional movement; diagonal moves may not cut blocked corners.
     """
     if start == goal:
         return [start]
 
-    # Heuristic: Chebyshev distance (since we allow diagonal moves)
     def h(c: tuple[int, int]) -> float:
-        return max(abs(c[0] - goal[0]), abs(c[1] - goal[1]))
+        dx, dy = abs(c[0] - goal[0]), abs(c[1] - goal[1])
+        return max(dx, dy) + (math.sqrt(2) - 1) * min(dx, dy)
 
     open_set: list[tuple[float, int, tuple[int, int]]] = []
     counter = 0
     heapq.heappush(open_set, (h(start), counter, start))
     came_from: dict[tuple[int, int], tuple[int, int]] = {}
     g_score: dict[tuple[int, int], float] = {start: 0.0}
+    closed: set[tuple[int, int]] = set()
 
     SQRT2 = math.sqrt(2)
     _DIRS = [
@@ -401,35 +423,34 @@ def _astar(
         (1, 1, SQRT2), (-1, 1, SQRT2), (1, -1, SQRT2), (-1, -1, SQRT2),
     ]
 
-    max_iterations = cols * rows * 2  # safety limit
-    iterations = 0
-
-    while open_set and iterations < max_iterations:
-        iterations += 1
+    while open_set:
         _, _, current = heapq.heappop(open_set)
-
+        if current in closed:
+            continue
         if current == goal:
-            # Reconstruct path
             path = [current]
             while current in came_from:
                 current = came_from[current]
                 path.append(current)
             path.reverse()
             return _simplify_path(path)
+        closed.add(current)
 
         for dc, dr, cost in _DIRS:
             neighbor = (current[0] + dc, current[1] + dr)
             if not (0 <= neighbor[0] < cols and 0 <= neighbor[1] < rows):
                 continue
-            if neighbor in blocked:
+            if neighbor in closed or is_blocked(neighbor):
+                continue
+            if dc and dr and (is_blocked((current[0] + dc, current[1]))
+                              or is_blocked((current[0], current[1] + dr))):
                 continue
             tentative_g = g_score[current] + cost
-            if tentative_g < g_score.get(neighbor, float('inf')):
+            if tentative_g < g_score.get(neighbor, float("inf")):
                 came_from[neighbor] = current
                 g_score[neighbor] = tentative_g
-                f = tentative_g + h(neighbor)
                 counter += 1
-                heapq.heappush(open_set, (f, counter, neighbor))
+                heapq.heappush(open_set, (tentative_g + h(neighbor), counter, neighbor))
 
     return []  # No path found
 

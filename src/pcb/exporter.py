@@ -189,6 +189,8 @@ def export_kicad_pcb(board: Board, path: Path | str) -> Path:
 
     # Traces
     for trace in board.traces:
+        if trace.is_ratsnest:
+            continue  # unrouted guide, not copper; KiCad computes its own ratsnest
         net_id = net_id_map.get(trace.net_name, 0)
         lines.append(
             f"  (segment (start {_fmt_mm(trace.start_x)} {_fmt_mm(trace.start_y)}) "
@@ -282,6 +284,8 @@ def export_svg(board: Board, path: Path | str) -> Path:
 
     # Traces
     for trace in board.traces:
+        if trace.is_ratsnest:
+            continue  # unrouted guide, not copper
         color = _LAYER_COLORS.get(trace.layer, "#c83232")
         svg_parts.append(
             f'<line x1="{trace.start_x}" y1="{trace.start_y}" '
@@ -482,7 +486,9 @@ def export_gerber(board: Board, output_dir: Path | str) -> list[Path]:
         return apertures[key]
 
     # Pre-register common apertures
-    trace_widths = {t.width_mm for t in board.traces}
+    # Unrouted guide lines (is_ratsnest) are not copper and are never exported.
+    copper_traces = [t for t in board.traces if not t.is_ratsnest]
+    trace_widths = {t.width_mm for t in copper_traces}
     for tw in trace_widths:
         _get_aperture("circle", tw)
 
@@ -507,7 +513,7 @@ def export_gerber(board: Board, output_dir: Path | str) -> list[Path]:
         ("F.Cu", "Copper,L1,Top", "F_Cu.gbr"),
         ("B.Cu", "Copper,L2,Bot", "B_Cu.gbr"),
     ]:
-        layer_traces = [t for t in board.traces if t.layer == layer_name]
+        layer_traces = [t for t in copper_traces if t.layer == layer_name]
         layer_pads = [
             p for c in board.components for p in c.pads
             if c.layer == layer_name or p.drill_mm > 0
