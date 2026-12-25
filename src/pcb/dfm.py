@@ -70,6 +70,11 @@ _TRACE_CURRENT_CAPACITY: list[tuple[float, float]] = [
 ]
 
 
+# Copper wedges narrower than this at a trace junction are reported as acid
+# traps (DFM-003). Slightly under 90° so grid-snapped right angles pass.
+_ACID_TRAP_MAX_DEG = 85.0
+
+
 def _max_current_for_width(width_mm: float) -> float:
     """Interpolate max current for a given trace width."""
     if width_mm <= _TRACE_CURRENT_CAPACITY[0][0]:
@@ -206,56 +211,57 @@ class DFMEngine:
     # ------------------------------------------------------------------
 
     def _check_acid_traps(self) -> list[DFMIssue]:
-        """Detect acute-angle trace junctions that trap etchant."""
+        """Detect acute-angle trace junctions that trap etchant.
+
+        At every point where two routed segments on the same layer meet, the
+        angle is measured between the two segments' directions pointing away
+        from that point, i.e. the angle of the copper wedge. A wedge clearly
+        below 90° (under 85°, allowing for grid snapping near pads) is acute and
+        can trap etchant; a straight run (180°), a 45° bend (135°) and a right
+        angle (90°) are fine.
+        """
         issues: list[DFMIssue] = []
         traces = [t for t in self.board.traces if not t.is_ratsnest]
         if len(traces) < 2:
             return issues
 
-        # Group traces by layer
-        layer_traces: dict[str, list[TraceSegment]] = {}
+        # (layer, rounded point) -> unit vectors pointing away from the point
+        ends: dict[tuple[str, int, int], list[tuple[float, float]]] = {}
         for t in traces:
-            layer_traces.setdefault(t.layer, []).append(t)
+            dx, dy = t.end_x - t.start_x, t.end_y - t.start_y
+            length = math.hypot(dx, dy)
+            if length < 0.01:
+                continue
+            ux, uy = dx / length, dy / length
+            for (px, py), away in (((t.start_x, t.start_y), (ux, uy)),
+                                   ((t.end_x, t.end_y), (-ux, -uy))):
+                key = (t.layer, round(px * 100), round(py * 100))  # 0.01 mm
+                ends.setdefault(key, []).append(away)
 
-        for layer, lt in layer_traces.items():
-            for i in range(len(lt)):
-                for j in range(i + 1, len(lt)):
-                    a, b = lt[i], lt[j]
-                    # Check if traces share an endpoint
-                    shared = None
-                    if abs(a.end_x - b.start_x) < 0.01 and abs(a.end_y - b.start_y) < 0.01:
-                        shared = (a.end_x, a.end_y)
-                        va = (a.end_x - a.start_x, a.end_y - a.start_y)
-                        vb = (b.end_x - b.start_x, b.end_y - b.start_y)
-                    elif abs(a.end_x - b.end_x) < 0.01 and abs(a.end_y - b.end_y) < 0.01:
-                        shared = (a.end_x, a.end_y)
-                        va = (a.end_x - a.start_x, a.end_y - a.start_y)
-                        vb = (b.start_x - b.end_x, b.start_y - b.end_y)
-                    else:
-                        continue
-
-                    la = math.hypot(*va)
-                    lb = math.hypot(*vb)
-                    if la < 0.01 or lb < 0.01:
-                        continue
-                    cos_angle = (va[0] * vb[0] + va[1] * vb[1]) / (la * lb)
-                    cos_angle = max(-1.0, min(1.0, cos_angle))
-                    angle_deg = math.degrees(math.acos(cos_angle))
-
-                    if angle_deg < 45:
-                        issues.append(DFMIssue(
-                            category=DFMCategory.MANUFACTURING,
-                            severity=DFMSeverity.WARNING,
-                            code="DFM-003",
-                            title="Acid trap detected",
-                            description=(
-                                f"Trace junction at ({shared[0]:.1f}, {shared[1]:.1f}) "
-                                f"has {angle_deg:.0f}° angle — etchant may pool."
-                            ),
-                            recommendation="Use 45° or 90° trace junctions.",
-                            x_mm=shared[0],
-                            y_mm=shared[1],
-                        ))
+        for (layer, kx, ky), vectors in ends.items():
+            if len(vectors) < 2:
+                continue
+            sharpest = 180.0
+            for i in range(len(vectors)):
+                for j in range(i + 1, len(vectors)):
+                    (ax, ay), (bx, by) = vectors[i], vectors[j]
+                    cos_angle = max(-1.0, min(1.0, ax * bx + ay * by))
+                    sharpest = min(sharpest, math.degrees(math.acos(cos_angle)))
+            if sharpest < _ACID_TRAP_MAX_DEG:
+                x, y = kx / 100, ky / 100
+                issues.append(DFMIssue(
+                    category=DFMCategory.MANUFACTURING,
+                    severity=DFMSeverity.WARNING,
+                    code="DFM-003",
+                    title="Acid trap detected",
+                    description=(
+                        f"Trace junction at ({x:.1f}, {y:.1f}) on {layer} "
+                        f"has a {sharpest:.0f}° angle — etchant may pool."
+                    ),
+                    recommendation="Use 45° or 90° trace junctions.",
+                    x_mm=x,
+                    y_mm=y,
+                ))
         return issues
 
     # ------------------------------------------------------------------
