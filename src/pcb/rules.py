@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from src.pcb.generator import Board, Pad, TraceSegment, Via
+from src.pcb.generator import Board, Pad, TraceSegment, Via, pad_edge_gap
 from src.utils.logger import get_logger
 
 log = get_logger("pcb.rules")
@@ -87,9 +87,7 @@ class DRCEngine:
                 if a.component_ref == b.component_ref:
                     continue  # Same component — handled by footprint
 
-                dist = math.hypot(a.x_mm - b.x_mm, a.y_mm - b.y_mm)
-                # Approximate edge-to-edge distance
-                edge_dist = dist - (a.width_mm + b.width_mm) / 2
+                edge_dist = pad_edge_gap(a, b)
                 if edge_dist < min_clr - 1e-6:
                     self.violations.append(DRCViolation(
                         rule="pad_clearance",

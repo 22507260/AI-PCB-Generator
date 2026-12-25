@@ -9,7 +9,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from src.pcb.generator import Board, PlacedComponent, TraceSegment, Via
+from src.pcb.generator import Board, PlacedComponent, TraceSegment, Via, pad_local_offset
 from src.utils.logger import get_logger
 
 log = get_logger("pcb.exporter")
@@ -67,10 +67,10 @@ def _component_body_bounds(
     if not comp.pads:
         return (-1.5, -1.0, 1.5, 1.0)
 
-    min_x = min((pad.x_mm - comp.x_mm) - pad.width_mm / 2 for pad in comp.pads) - margin_mm
-    max_x = max((pad.x_mm - comp.x_mm) + pad.width_mm / 2 for pad in comp.pads) + margin_mm
-    min_y = min((pad.y_mm - comp.y_mm) - pad.height_mm / 2 for pad in comp.pads) - margin_mm
-    max_y = max((pad.y_mm - comp.y_mm) + pad.height_mm / 2 for pad in comp.pads) + margin_mm
+    min_x = min(pad_local_offset(comp, pad)[0] - pad.width_mm / 2 for pad in comp.pads) - margin_mm
+    max_x = max(pad_local_offset(comp, pad)[0] + pad.width_mm / 2 for pad in comp.pads) + margin_mm
+    min_y = min(pad_local_offset(comp, pad)[1] - pad.height_mm / 2 for pad in comp.pads) - margin_mm
+    max_y = max(pad_local_offset(comp, pad)[1] + pad.height_mm / 2 for pad in comp.pads) + margin_mm
     return min_x, min_y, max_x, max_y
 
 
@@ -168,15 +168,18 @@ def export_kicad_pcb(board: Board, path: Path | str) -> Path:
             net_id = net_id_map.get(pad.net_name, 0)
             pad_type = "thru_hole" if pad.drill_mm > 0 else "smd"
             pad_shape = pad.shape
-            rel_x = pad.x_mm - comp.x_mm
-            rel_y = pad.y_mm - comp.y_mm
+            rel_x, rel_y = pad_local_offset(comp, pad)
+            # KiCad stores pad angles as absolute orientation (footprint + pad).
+            angle_str = f" {_fmt_mm(pad.rotation_deg)}" if pad.rotation_deg else ""
 
             drill_str = f" (drill {_fmt_mm(pad.drill_mm)})" if pad.drill_mm > 0 else ""
+            if pad_shape == "roundrect":
+                drill_str += " (roundrect_rratio 0.25)"
             pad_layers = _pad_layers_for(comp, pad.drill_mm)
 
             lines.append(
                 f'    (pad "{pad.number}" {pad_type} {pad_shape} '
-                f"(at {_fmt_mm(rel_x)} {_fmt_mm(rel_y)}) "
+                f"(at {_fmt_mm(rel_x)} {_fmt_mm(rel_y)}{angle_str}) "
                 f"(size {_fmt_mm(pad.width_mm)} {_fmt_mm(pad.height_mm)})"
                 f"{drill_str} "
                 f"{pad_layers} "
@@ -243,10 +246,10 @@ def _component_silk_bounds(
             comp.y_mm + half_h,
         )
 
-    min_x = min(pad.x_mm - (pad.width_mm or 0.8) / 2 for pad in comp.pads) - clearance_mm
-    max_x = max(pad.x_mm + (pad.width_mm or 0.8) / 2 for pad in comp.pads) + clearance_mm
-    min_y = min(pad.y_mm - (pad.height_mm or pad.width_mm or 0.8) / 2 for pad in comp.pads) - clearance_mm
-    max_y = max(pad.y_mm + (pad.height_mm or pad.width_mm or 0.8) / 2 for pad in comp.pads) + clearance_mm
+    min_x = min(pad.x_mm - (pad.world_size()[0] or 0.8) / 2 for pad in comp.pads) - clearance_mm
+    max_x = max(pad.x_mm + (pad.world_size()[0] or 0.8) / 2 for pad in comp.pads) + clearance_mm
+    min_y = min(pad.y_mm - (pad.world_size()[1] or 0.8) / 2 for pad in comp.pads) - clearance_mm
+    max_y = max(pad.y_mm + (pad.world_size()[1] or 0.8) / 2 for pad in comp.pads) + clearance_mm
     return min_x, min_y, max_x, max_y
 
 
@@ -302,7 +305,7 @@ def export_svg(board: Board, path: Path | str) -> Path:
     for comp in board.components:
         for pad in comp.pads:
             color = _LAYER_COLORS.get(comp.layer, "#c83232")
-            w, h = pad.width_mm, pad.height_mm
+            w, h = pad.world_size()
             if pad.shape == "circle":
                 svg_parts.append(
                     f'<circle cx="{pad.x_mm}" cy="{pad.y_mm}" r="{w / 2}" '
@@ -451,6 +454,7 @@ def export_gerber(board: Board, output_dir: Path | str) -> list[Path]:
       - B_Cu.gbr      — Back copper
       - F_Mask.gbr    — Front solder mask
       - B_Mask.gbr    — Back solder mask
+      - F_Paste.gbr / B_Paste.gbr — Solder paste (SMD pads only, when present)
       - F_SilkS.gbr   — Front silkscreen
       - Edge_Cuts.gbr — Board outline
       - drill.drl     — Excellon drill file (PTH + NPTH)
@@ -470,7 +474,8 @@ def export_gerber(board: Board, output_dir: Path | str) -> list[Path]:
         if shape == "circle":
             key = f"C,{w_mm:.4f}"
         else:
-            key = f"R,{w_mm:.4f}X{h_mm or w_mm:.4f}"
+            kind = "O" if shape == "oval" else "R"
+            key = f"{kind},{w_mm:.4f}X{h_mm or w_mm:.4f}"
         if key not in apertures:
             apertures[key] = next_d
             next_d += 1
@@ -483,8 +488,9 @@ def export_gerber(board: Board, output_dir: Path | str) -> list[Path]:
 
     for comp in board.components:
         for pad in comp.pads:
-            pw = pad.width_mm or 0.8
-            ph = pad.height_mm or pw
+            pw, ph = pad.world_size()
+            pw = pw or 0.8
+            ph = ph or pw
             _get_aperture(pad.shape or "circle", pw, ph)
 
     for via in board.vias:
@@ -527,8 +533,9 @@ def export_gerber(board: Board, output_dir: Path | str) -> list[Path]:
 
         # Flash pads
         for pad in layer_pads:
-            pw = pad.width_mm or 0.8
-            ph = pad.height_mm or pw
+            pw, ph = pad.world_size()
+            pw = pw or 0.8
+            ph = ph or pw
             d = _get_aperture(pad.shape or "circle", pw, ph)
             lines.append(f"D{d}*")
             x = _mm_to_coord(pad.x_mm)
@@ -571,7 +578,8 @@ def export_gerber(board: Board, output_dir: Path | str) -> list[Path]:
             if shape == "circle":
                 key = f"C,{w_exp:.4f}"
             else:
-                key = f"R,{w_exp:.4f}X{h_exp:.4f}"
+                kind = "O" if shape == "oval" else "R"
+                key = f"{kind},{w_exp:.4f}X{h_exp:.4f}"
             if key not in mask_apertures:
                 mask_apertures[key] = mask_d
                 mask_d += 1
@@ -581,8 +589,9 @@ def export_gerber(board: Board, output_dir: Path | str) -> list[Path]:
 
         # Pre-compute apertures
         for pad in layer_pads:
-            pw = pad.width_mm or 0.8
-            ph = pad.height_mm or pw
+            pw, ph = pad.world_size()
+            pw = pw or 0.8
+            ph = ph or pw
             _get_mask_ap(pad.shape or "circle", pw, ph)
         for via in board.vias:
             _get_mask_ap("circle", via.diameter_mm)
@@ -592,8 +601,9 @@ def export_gerber(board: Board, output_dir: Path | str) -> list[Path]:
 
         # Mask openings at pads
         for pad in layer_pads:
-            pw = pad.width_mm or 0.8
-            ph = pad.height_mm or pw
+            pw, ph = pad.world_size()
+            pw = pw or 0.8
+            ph = ph or pw
             d = _get_mask_ap(pad.shape or "circle", pw, ph)
             lines.append(f"D{d}*")
             x = _mm_to_coord(pad.x_mm)
@@ -607,6 +617,49 @@ def export_gerber(board: Board, output_dir: Path | str) -> list[Path]:
             y = _mm_to_coord(_flip_y(via.y_mm))
             lines.append(f"X{x}Y{y}D03*")
 
+        lines.extend(_gerber_footer())
+        fpath = output_dir / filename
+        _write_gerber(fpath, lines)
+        files.append(fpath)
+
+    # ── Solder paste layers (SMD pads only, for the stencil) ──
+    for layer_name, file_func, filename in [
+        ("F.Cu", "Paste,Top", "F_Paste.gbr"),
+        ("B.Cu", "Paste,Bot", "B_Paste.gbr"),
+    ]:
+        paste_pads = [
+            p for c in board.components for p in c.pads
+            if c.layer == layer_name and p.drill_mm <= 0
+        ]
+        if not paste_pads:
+            continue
+
+        paste_apertures: dict[str, int] = {}
+        for pad in paste_pads:
+            pw, ph = pad.world_size()
+            pw = pw or 0.8
+            ph = ph or pw
+            if pad.shape == "circle":
+                key = f"C,{pw:.4f}"
+            else:
+                key = f"{'O' if pad.shape == 'oval' else 'R'},{pw:.4f}X{ph:.4f}"
+            paste_apertures.setdefault(key, 10 + len(paste_apertures))
+
+        lines = _gerber_header(file_func)
+        for key, d_code in sorted(paste_apertures.items(), key=lambda x: x[1]):
+            lines.append(f"%ADD{d_code}{key}*%")
+        for pad in paste_pads:
+            pw, ph = pad.world_size()
+            pw = pw or 0.8
+            ph = ph or pw
+            if pad.shape == "circle":
+                key = f"C,{pw:.4f}"
+            else:
+                key = f"{'O' if pad.shape == 'oval' else 'R'},{pw:.4f}X{ph:.4f}"
+            lines.append(f"D{paste_apertures[key]}*")
+            lines.append(
+                f"X{_mm_to_coord(pad.x_mm)}Y{_mm_to_coord(_flip_y(pad.y_mm))}D03*"
+            )
         lines.extend(_gerber_footer())
         fpath = output_dir / filename
         _write_gerber(fpath, lines)

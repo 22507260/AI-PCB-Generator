@@ -17,6 +17,7 @@ from src.ai.schemas import (
     NetSpec,
     PinRef,
 )
+from src.pcb import footprints
 from src.pcb.components import ComponentDB
 from src.utils.logger import get_logger
 
@@ -35,9 +36,59 @@ class Pad:
     width_mm: float = 1.0
     height_mm: float = 1.0
     drill_mm: float = 0.0  # 0 = SMD
-    shape: str = "circle"   # circle, rect, oval
+    shape: str = "circle"   # circle, rect, oval, roundrect
     number: str = ""
     component_ref: str = ""
+    # Pad orientation on the board in degrees (KiCad convention: positive is
+    # counter-clockwise as displayed). width_mm/height_mm are in the pad's own
+    # frame; use world_size() for board-axis extents.
+    rotation_deg: float = 0.0
+
+    def world_size(self) -> tuple[float, float]:
+        """Board-axis (width, height) of the pad's bounding box."""
+        a = self.rotation_deg % 180
+        if a < 1e-6 or abs(a - 180) < 1e-6:
+            return self.width_mm, self.height_mm
+        if abs(a - 90) < 1e-6:
+            return self.height_mm, self.width_mm
+        r = math.radians(a)
+        c, s = abs(math.cos(r)), abs(math.sin(r))
+        return (self.width_mm * c + self.height_mm * s,
+                self.width_mm * s + self.height_mm * c)
+
+
+def rotate_local(x: float, y: float, rotation_deg: float) -> tuple[float, float]:
+    """Rotate a footprint-local offset into board orientation.
+
+    Coordinates are Y-down; positive angles turn counter-clockwise as displayed,
+    the same as a KiCad footprint ``(at x y angle)``.
+    """
+    if not rotation_deg:
+        return x, y
+    r = math.radians(rotation_deg)
+    c, s = math.cos(r), math.sin(r)
+    return x * c + y * s, -x * s + y * c
+
+
+def pad_edge_gap(a: Pad, b: Pad) -> float:
+    """Approximate edge-to-edge distance between two pads (negative = overlap).
+
+    Round pads use their radii; other shapes use their board-axis bounding boxes.
+    """
+    if a.shape == "circle" and b.shape == "circle":
+        return math.hypot(a.x_mm - b.x_mm, a.y_mm - b.y_mm) - (a.width_mm + b.width_mm) / 2
+    aw, ah = a.world_size()
+    bw, bh = b.world_size()
+    gx = abs(a.x_mm - b.x_mm) - (aw + bw) / 2
+    gy = abs(a.y_mm - b.y_mm) - (ah + bh) / 2
+    if gx > 0 and gy > 0:
+        return math.hypot(gx, gy)
+    return max(gx, gy)
+
+
+def pad_local_offset(comp: "PlacedComponent", pad: Pad) -> tuple[float, float]:
+    """Pad position relative to its footprint origin, in the unrotated footprint frame."""
+    return rotate_local(pad.x_mm - comp.x_mm, pad.y_mm - comp.y_mm, -comp.rotation_deg)
 
 
 @dataclass
@@ -193,50 +244,66 @@ class PCBGenerator:
             comp.pins = [PinSpec(number="1", name="1"), PinSpec(number="2", name="2")]
             log.warning("Component '%s' has no pins — generated 2 default pins", comp.ref)
 
-        pin_count = len(comp.pins)
-        pad_spacing = 5.08  # mm (standard 200mil pitch for THT)
+        # Local pad geometry: explicit footprint pads, then the built-in package
+        # library, then generic through-hole pads as a last resort.
+        local = self._footprint_pads(comp, placed.footprint)
+        if local is None:
+            log.warning(
+                "No pad geometry for %s (package %r, footprint %r) — using generic "
+                "through-hole pads", comp.ref, comp.package, placed.footprint,
+            )
+            local = _generic_tht_pads(comp)
 
-        if pin_count <= 3:
-            # Inline pads for small components (resistors, caps, LEDs, etc.)
-            for i, pin in enumerate(comp.pins):
-                placed.pads.append(Pad(
-                    number=pin.number,
-                    component_ref=comp.ref,
-                    x_mm=comp.x_mm + (i - (pin_count - 1) / 2) * pad_spacing,
-                    y_mm=comp.y_mm,
-                    width_mm=1.6,
-                    height_mm=1.6,
-                    shape="circle",
-                    drill_mm=0.8,
-                ))
-        else:
-            # Dual-row (DIP/SOIC style) or quad (QFP style)
-            half = pin_count // 2
-            pin_pitch = 2.54   # mm between pins in same row
-            row_spacing = 3.81  # mm from center to each row (7.62mm DIP width)
-            for i, pin in enumerate(comp.pins):
-                if i < half:
-                    # Left side
-                    px = comp.x_mm - row_spacing
-                    py = comp.y_mm + (i - (half - 1) / 2) * pin_pitch
-                else:
-                    # Right side
-                    j = i - half
-                    px = comp.x_mm + row_spacing
-                    py = comp.y_mm + ((half - 1) / 2 - j) * pin_pitch
-
-                placed.pads.append(Pad(
-                    number=pin.number,
-                    component_ref=comp.ref,
-                    x_mm=px,
-                    y_mm=py,
-                    width_mm=1.6,
-                    height_mm=1.6,
-                    shape="circle",
-                    drill_mm=0.8,
-                ))
+        for pin_number, lx, ly, w, h, shape, drill in local:
+            dx, dy = rotate_local(lx, ly, comp.rotation_deg)
+            placed.pads.append(Pad(
+                number=pin_number,
+                component_ref=comp.ref,
+                x_mm=comp.x_mm + dx,
+                y_mm=comp.y_mm + dy,
+                width_mm=w,
+                height_mm=h,
+                shape=shape,
+                drill_mm=drill,
+                rotation_deg=comp.rotation_deg,
+            ))
 
         return placed
+
+    @staticmethod
+    def _footprint_pads(
+        comp: ComponentSpec, footprint: str,
+    ) -> list[tuple[str, float, float, float, float, str, float]] | None:
+        """Pad geometry for *comp* as (pin number, x, y, w, h, shape, drill), local frame.
+
+        Pins are matched to footprint pads by number when the numbers agree,
+        otherwise by order (pin i -> pad i+1). Extra footprint pads that share a
+        number with a pin (e.g. a SOT-223 tab) are kept as additional pads.
+        """
+        pins = comp.pins
+        if comp.footprint and comp.footprint.pads:
+            defs = [
+                footprints.PadDef(p.number, p.x_mm, p.y_mm, p.width_mm, p.height_mm,
+                                  p.shape.value, p.drill_mm)
+                for p in comp.footprint.pads
+            ]
+            if len({d.number for d in defs}) < len(pins):
+                defs = None
+        else:
+            defs = footprints.lookup(comp.package or "", footprint or "", len(pins))
+        if not defs:
+            return None
+
+        pin_numbers = [p.number for p in pins]
+        def_numbers = list(dict.fromkeys(d.number for d in defs))
+        if set(pin_numbers) <= set(def_numbers):
+            mapping = {n: n for n in def_numbers}
+        else:
+            mapping = {dn: pin_numbers[i] for i, dn in enumerate(def_numbers[: len(pins)])}
+        return [
+            (mapping[d.number], d.x_mm, d.y_mm, d.width_mm, d.height_mm, d.shape, d.drill_mm)
+            for d in defs if d.number in mapping
+        ]
 
     def _resolve_footprint(self, comp: ComponentSpec) -> str:
         """Resolve the most useful KiCad footprint identifier for export."""
@@ -362,3 +429,29 @@ class PCBGenerator:
                         end_x=bx, end_y=by, width_mm=tw,
                         layer="F.Cu", is_ratsnest=True,
                     ))
+
+
+def _generic_tht_pads(
+    comp: ComponentSpec,
+) -> list[tuple[str, float, float, float, float, str, float]]:
+    """Fallback pads when the package is unknown: 1.6 mm round through-hole pads.
+
+    Up to 3 pins sit in a row at 5.08 mm pitch; more pins form two rows 7.62 mm
+    apart at 2.54 mm pitch (pin 1 top-left, counter-clockwise numbering).
+    """
+    pins = comp.pins
+    n = len(pins)
+    pads = []
+    if n <= 3:
+        for i, pin in enumerate(pins):
+            pads.append((pin.number, (i - (n - 1) / 2) * 5.08, 0.0, 1.6, 1.6, "circle", 0.8))
+        return pads
+    half = n // 2
+    for i, pin in enumerate(pins):
+        if i < half:
+            x, y = -3.81, (i - (half - 1) / 2) * 2.54
+        else:
+            j = i - half
+            x, y = 3.81, ((half - 1) / 2 - j) * 2.54
+        pads.append((pin.number, x, y, 1.6, 1.6, "circle", 0.8))
+    return pads

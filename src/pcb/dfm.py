@@ -10,7 +10,7 @@ import math
 from dataclasses import dataclass, field
 from enum import Enum
 
-from src.pcb.generator import Board, Pad, PlacedComponent, TraceSegment, Via
+from src.pcb.generator import Board, Pad, PlacedComponent, TraceSegment, Via, pad_edge_gap
 from src.utils.logger import get_logger
 
 log = get_logger("pcb.dfm")
@@ -498,9 +498,8 @@ class DFMEngine:
                     continue
                 checked.add(pair_key)
 
-                dist = math.hypot(a.x_mm - b.x_mm, a.y_mm - b.y_mm)
-                edge_dist = dist - (a.width_mm + b.width_mm) / 2
-                if edge_dist < min_gap and edge_dist >= 0:
+                edge_dist = pad_edge_gap(a, b)
+                if edge_dist < min_gap - 1e-6 and edge_dist >= 0:
                     issues.append(DFMIssue(
                         category=DFMCategory.ASSEMBLY,
                         severity=DFMSeverity.WARNING,

@@ -257,21 +257,21 @@ def category(comp: PlacedComponent) -> str:
 def component_transform(comp: PlacedComponent, point: Vec3, thickness: float) -> Vec3:
     """Preserve footprint origin. Back placement flips local Y and Z.
 
-    Local model Y is up; positive board rotation is counterclockwise in
-    the Y-down board coordinates, matching the generator's pad transform.
+    Local model Y is up; positive board rotation is counterclockwise as
+    displayed (KiCad convention), matching the generator's pad transform.
     """
     x, y, z = point
     back = comp.layer == "B.Cu"
     if back:
         y, z = -y, -z
-    angle = math.radians(-comp.rotation_deg)
+    angle = math.radians(comp.rotation_deg)
     c, s = math.cos(angle), math.sin(angle)
     return (comp.x_mm + x * c - y * s, -comp.y_mm + x * s + y * c, z - (thickness if back else 0))
 
 
 def local_pads(comp):
     """Convert already-positioned world pads to model-local coordinates."""
-    a = math.radians(comp.rotation_deg)
+    a = math.radians(-comp.rotation_deg)
     c, s = math.cos(a), math.sin(a)
     result = []
     for pad in comp.pads:
@@ -439,7 +439,7 @@ def build_scene(board: Board, registry=None, use_models=True) -> Scene:
                 shape = scale(
                     Point(x, y).buffer(0.5, quad_segs=12), p.width_mm, p.height_mm, origin=(x, y)
                 )
-            shape = rotate(shape, -comp.rotation_deg, origin=(x, y))
+            shape = rotate(shape, comp.rotation_deg, origin=(x, y))
             ring = shape.difference(drilled).intersection(outline)
             if p.drill_mm or comp.layer != "B.Cu":
                 scene.groups["pads"] += surface(ring, 0.028, GOLD)

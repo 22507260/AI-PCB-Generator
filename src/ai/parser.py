@@ -43,6 +43,7 @@ class CircuitValidator:
 
         self._check_power_nets()
         self._check_bypass_caps()
+        self._check_packages()
         self._assign_positions()
 
         if self.warnings:
@@ -222,6 +223,25 @@ class CircuitValidator:
             self.warnings.append(
                 ValidationWarning("No power supply net found (VCC/VDD/VIN).")
             )
+
+    def _check_packages(self) -> None:
+        """Note components whose package has no built-in pad geometry."""
+        from src.pcb import footprints
+
+        for comp in self.spec.components:
+            if comp.footprint and comp.footprint.pads:
+                continue
+            fp_name = comp.footprint.name if comp.footprint else ""
+            if footprints.lookup(comp.package or "", fp_name, len(comp.pins) or 2) is None:
+                self.warnings.append(
+                    ValidationWarning(
+                        f"{comp.ref}: no built-in pad geometry for package "
+                        f"'{comp.package or fp_name or '?'}' with {len(comp.pins)} pins — "
+                        "generic through-hole pads will be used; check the footprint "
+                        "before ordering boards.",
+                        severity="info",
+                    )
+                )
 
     def _check_bypass_caps(self) -> None:
         """Warn if ICs exist without nearby bypass capacitors."""

@@ -707,8 +707,9 @@ class _PCBGraphicsView(QGraphicsView):
                 continue
 
             for pad in comp.pads:
-                w = pad.width_mm * scale
-                h = pad.height_mm * scale
+                pw_mm, ph_mm = pad.world_size()
+                w = pw_mm * scale
+                h = ph_mm * scale
                 px = pad.x_mm * scale
                 py = pad.y_mm * scale
 
