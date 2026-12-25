@@ -10,7 +10,9 @@ import math
 from dataclasses import dataclass, field
 from enum import Enum
 
-from src.pcb.generator import Board, Pad, PlacedComponent, TraceSegment, Via, pad_edge_gap
+from src.pcb.generator import (
+    Board, Pad, PlacedComponent, TraceSegment, Via, pad_edge_gap, placed_extent,
+)
 from src.utils.logger import get_logger
 
 log = get_logger("pcb.dfm")
@@ -339,16 +341,37 @@ class DFMEngine:
         min_spacing = 1.0  # mm edge-to-edge minimum for assembly
         comps = self.board.components
 
+        boxes = [placed_extent(c, margin_mm=0.0) for c in comps]
+
         for i in range(len(comps)):
             for j in range(i + 1, len(comps)):
                 a, b = comps[i], comps[j]
-                dist = math.hypot(a.x_mm - b.x_mm, a.y_mm - b.y_mm)
-                # Rough estimate: subtract component body sizes
-                body_a = self._component_body_radius(a)
-                body_b = self._component_body_radius(b)
-                edge_dist = dist - body_a - body_b
+                if a.layer != b.layer and all(p.drill_mm <= 0 for p in (*a.pads, *b.pads)):
+                    continue  # SMD parts on opposite sides cannot collide
+                (ax0, ay0, ax1, ay1), (bx0, by0, bx1, by1) = boxes[i], boxes[j]
+                gap_x = max(bx0 - ax1, ax0 - bx1)
+                gap_y = max(by0 - ay1, ay0 - by1)
+                if gap_x < 0 and gap_y < 0:
+                    issues.append(DFMIssue(
+                        category=DFMCategory.ASSEMBLY,
+                        severity=DFMSeverity.CRITICAL,
+                        code="DFM-006",
+                        title="Components overlap",
+                        description=(
+                            f"{a.ref} and {b.ref} overlap by "
+                            f"{min(-gap_x, -gap_y):.2f}mm — their pads collide."
+                        ),
+                        recommendation="Move the components apart.",
+                        refs=[a.ref, b.ref],
+                        x_mm=(max(ax0, bx0) + min(ax1, bx1)) / 2,
+                        y_mm=(max(ay0, by0) + min(ay1, by1)) / 2,
+                    ))
+                    continue
+                # Edge-to-edge distance between the two pad outlines
+                edge_dist = (math.hypot(gap_x, gap_y) if gap_x > 0 and gap_y > 0
+                             else max(gap_x, gap_y))
 
-                if edge_dist < min_spacing and edge_dist >= 0:
+                if edge_dist < min_spacing:
                     issues.append(DFMIssue(
                         category=DFMCategory.ASSEMBLY,
                         severity=DFMSeverity.WARNING,
@@ -597,21 +620,6 @@ class DFMEngine:
                     recommendation="Add serpentine tuning to shorter net.",
                 ))
         return issues
-
-    # ------------------------------------------------------------------
-    # Helpers
-    # ------------------------------------------------------------------
-
-    @staticmethod
-    def _component_body_radius(comp: PlacedComponent) -> float:
-        """Estimate component body radius from pad positions."""
-        if not comp.pads:
-            return 2.0  # default estimate
-        max_dist = 0.0
-        for pad in comp.pads:
-            dist = math.hypot(pad.x_mm - comp.x_mm, pad.y_mm - comp.y_mm)
-            max_dist = max(max_dist, dist)
-        return max_dist + 0.5  # add body margin
 
 
 # ======================================================================

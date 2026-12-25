@@ -455,3 +455,39 @@ def _generic_tht_pads(
             x, y = 3.81, ((half - 1) / 2 - j) * 2.54
         pads.append((pin.number, x, y, 1.6, 1.6, "circle", 0.8))
     return pads
+
+
+def component_extent(comp: ComponentSpec, margin_mm: float = 0.25) -> tuple[float, float, float, float]:
+    """Local (min_x, min_y, max_x, max_y) of a component's pads plus a courtyard margin.
+
+    Uses the same pad geometry as the generator (explicit pads, the built-in
+    package library or the generic fallback) and the component's rotation, in
+    footprint-origin coordinates. Used to place components without overlap.
+    """
+    pins = comp.pins or []
+    if not pins:
+        return (-1.5, -1.0, 1.5, 1.0)
+    fp_name = comp.footprint.name if comp.footprint else ""
+    local = PCBGenerator._footprint_pads(comp, fp_name) or _generic_tht_pads(comp)
+    xs0, ys0, xs1, ys1 = [], [], [], []
+    for _, lx, ly, w, h, _, _ in local:
+        x, y = rotate_local(lx, ly, comp.rotation_deg)
+        pw, ph = Pad(width_mm=w, height_mm=h, rotation_deg=comp.rotation_deg).world_size()
+        xs0.append(x - pw / 2)
+        xs1.append(x + pw / 2)
+        ys0.append(y - ph / 2)
+        ys1.append(y + ph / 2)
+    return (min(xs0) - margin_mm, min(ys0) - margin_mm,
+            max(xs1) + margin_mm, max(ys1) + margin_mm)
+
+
+def placed_extent(comp: PlacedComponent, margin_mm: float = 0.25) -> tuple[float, float, float, float]:
+    """Board (min_x, min_y, max_x, max_y) of a placed component's pads plus a margin."""
+    if not comp.pads:
+        return (comp.x_mm - 1.5, comp.y_mm - 1.0, comp.x_mm + 1.5, comp.y_mm + 1.0)
+    boxes = []
+    for pad in comp.pads:
+        w, h = pad.world_size()
+        boxes.append((pad.x_mm - w / 2, pad.y_mm - h / 2, pad.x_mm + w / 2, pad.y_mm + h / 2))
+    return (min(b[0] for b in boxes) - margin_mm, min(b[1] for b in boxes) - margin_mm,
+            max(b[2] for b in boxes) + margin_mm, max(b[3] for b in boxes) + margin_mm)
