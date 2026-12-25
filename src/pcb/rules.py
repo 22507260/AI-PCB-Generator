@@ -8,7 +8,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, field
 
-from src.pcb.generator import Board, Pad, TraceSegment, Via, pad_edge_gap
+from src.pcb.generator import Board, Pad, TraceSegment, Via, pad_edge_gap, rotate_local
 from src.utils.logger import get_logger
 
 log = get_logger("pcb.rules")
@@ -187,14 +187,28 @@ class DRCEngine:
 
     @classmethod
     def _segment_pad_distance(cls, trace: TraceSegment, pad: Pad) -> float:
-        """Distance from a trace centreline to a pad's copper edge (0 if it touches)."""
+        """Distance from a trace centreline to a pad's copper edge (0 if it touches).
+
+        Every pad shape is a rounded rectangle in the pad's own frame: rect
+        (corner radius 0), roundrect (0.25 × the short side, as exported to
+        KiCad), oval (half the short side) and circle (half the width). The
+        distance is taken to the inner rectangle (shrunk by that radius) and
+        the radius subtracted, so rounded corners are not treated as square.
+        """
+        w, h = pad.width_mm, pad.height_mm or pad.width_mm
+        short = min(w, h)
+        radius = {"circle": w / 2, "oval": short / 2, "roundrect": 0.25 * short}.get(pad.shape, 0.0)
         if pad.shape == "circle":
-            d = cls._point_to_segment_distance(
-                pad.x_mm, pad.y_mm, trace.start_x, trace.start_y, trace.end_x, trace.end_y)
-            return max(0.0, d - pad.width_mm / 2)
-        w, h = pad.world_size()
-        x0, y0, x1, y1 = pad.x_mm - w / 2, pad.y_mm - h / 2, pad.x_mm + w / 2, pad.y_mm + h / 2
-        p1, p2 = (trace.start_x, trace.start_y), (trace.end_x, trace.end_y)
+            w = h = 2 * radius
+        # Segment end points in the pad's unrotated frame, centred on the pad
+        p1 = rotate_local(trace.start_x - pad.x_mm, trace.start_y - pad.y_mm, -pad.rotation_deg)
+        p2 = rotate_local(trace.end_x - pad.x_mm, trace.end_y - pad.y_mm, -pad.rotation_deg)
+        hw, hh = max(w / 2 - radius, 0.0), max(h / 2 - radius, 0.0)
+        return max(0.0, cls._segment_box_distance(p1, p2, -hw, -hh, hw, hh) - radius)
+
+    @classmethod
+    def _segment_box_distance(cls, p1, p2, x0, y0, x1, y1) -> float:
+        """Distance from segment p1–p2 to an axis-aligned box (which may be a line or a point)."""
 
         def inside(p):
             return x0 <= p[0] <= x1 and y0 <= p[1] <= y1
