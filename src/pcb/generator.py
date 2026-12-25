@@ -393,6 +393,14 @@ class PCBGenerator:
                         "Net '%s': no pad for %s pin %s (available: %s)",
                         net.name, pin_ref.ref, pin_ref.pin, avail,
                     )
+
+        # Pads sharing a number are one electrical pin (e.g. a SOT-223 tab and
+        # pin 2); the lookup above reached only one of them, so copy its net.
+        for comp in board.components:
+            by_number: dict[str, str] = {p.number: p.net_name for p in comp.pads if p.net_name}
+            for pad in comp.pads:
+                if not pad.net_name and pad.number in by_number:
+                    pad.net_name = by_number[pad.number]
         log.info("Net assignment: %d matched, %d failed", matched, failed)
 
     def _generate_traces(self, board: Board) -> None:

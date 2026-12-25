@@ -113,6 +113,7 @@ def test_non_numeric_pins_map_by_order():
 
 
 def test_sot223_tab_is_extra_pad_on_pin_2():
+    """The tab shares pin 2's number, so both pads must end up on pin 2's net."""
     board = _board(ComponentSpec(ref="U1", value="AMS1117", package="SOT-223", pins=_pins(3), x_mm=0, y_mm=0))
     numbers = [p.number for p in board.components[0].pads]
     assert numbers.count("2") == 2 and len(numbers) == 4
@@ -178,3 +179,13 @@ def test_validation_notes_unknown_package():
     _, warnings = validate_circuit(spec)
     notes = [w.message for w in warnings if "pad geometry" in w.message]
     assert len(notes) == 1 and notes[0].startswith("X1:")
+
+
+def test_sot223_tab_gets_pin_2s_net():
+    from src.ai.schemas import NetSpec, PinRef
+    board = _board(
+        ComponentSpec(ref="U1", value="AMS1117", package="SOT-223", pins=_pins(3), x_mm=0, y_mm=0),
+        ComponentSpec(ref="R1", value="1k", package="0805", pins=_pins(2), x_mm=10, y_mm=0),
+        nets=[NetSpec(name="VOUT", connections=[PinRef(ref="U1", pin="2"), PinRef(ref="R1", pin="1")])],
+    )
+    assert [p.net_name for p in board.components[0].pads if p.number == "2"] == ["VOUT", "VOUT"]
